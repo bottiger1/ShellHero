@@ -36,6 +36,10 @@ pub(crate) struct Setup {
     pub kex: Option<Vec<russh::kex::Name>>,
     pub methods: Vec<MethodKind>,
     pub login_key: Option<PublicKey>,
+    /// The key alone is not enough: the questions come after it.
+    pub key_is_half: bool,
+    /// Never answers when asked to listen for a remote tunnel.
+    pub ignore_forwards: bool,
     pub ask: Ask,
     pub shell: Shell,
 }
@@ -46,6 +50,8 @@ impl Default for Setup {
             kex: None,
             methods: vec![MethodKind::Password],
             login_key: None,
+            key_is_half: false,
+            ignore_forwards: false,
             ask: Ask::Password,
             shell: Shell::Echo,
         }
@@ -143,6 +149,10 @@ impl server::Handler for Peer {
 
     async fn auth_publickey(&mut self, _: &str, key: VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
         let ok = self.setup.login_key.as_ref().is_some_and(|k| k.key_data() == key.public_key.key_data());
+        if ok && self.setup.key_is_half {
+            let next = MethodSet::from(&[MethodKind::KeyboardInteractive][..]);
+            return Ok(Auth::Reject { proceed_with_methods: Some(next), partial_success: true });
+        }
         Ok(if ok { Auth::Accept } else { Auth::reject() })
     }
 
@@ -224,6 +234,9 @@ impl server::Handler for Peer {
     }
 
     async fn tcpip_forward(&mut self, address: &str, port: &mut u32, session: &mut server::Session) -> Result<bool, Self::Error> {
+        if self.setup.ignore_forwards {
+            std::future::pending::<()>().await;
+        }
         let Ok(listener) = TcpListener::bind((address, *port as u16)).await else { return Ok(false) };
         self.seen.lock().unwrap().push(format!("listen {address}"));
         *port = listener.local_addr().unwrap().port().into();
@@ -432,6 +445,52 @@ net_test!(questions_that_never_come_fall_back_to_password, {
     assert_eq!(tab.answer("wrong").await, "Password for me|Password");
     assert_eq!(tab.answer(PASSWORD).await, "Wrong password. Try again|Password");
     tab.connected().await;
+});
+
+net_test!(typing_before_login_never_reaches_the_shell, {
+    let server = TestServer::start(Setup::default()).await;
+    let mut tab = Tab::open(&server, |o| o.password = None);
+    let question = tab.question().await;
+    tab.commands.send(Command::Input(b"too-early\r".to_vec())).unwrap();
+    let Question::Prompts { reply, .. } = question else { panic!() };
+    reply.send(vec![Zeroizing::new(PASSWORD.to_owned())]).unwrap();
+    tab.connected().await;
+    tab.commands.send(Command::Input(b"later".to_vec())).unwrap();
+    let mut all = String::new();
+    while !all.contains("later") {
+        if let Event::Output(data) = tab.next().await {
+            all.push_str(&String::from_utf8_lossy(&data));
+        }
+    }
+    assert!(!all.contains("too-early"), "{all:?}");
+});
+
+net_test!(saved_password_is_not_sent_as_the_code_after_a_key, {
+    let key = keys::generate(keys::KeyKind::Ed25519, "", None).unwrap();
+    let server = TestServer::start(Setup {
+        methods: vec![MethodKind::PublicKey, MethodKind::KeyboardInteractive],
+        login_key: Some(PublicKey::from_openssh(&key.public_line()).unwrap()),
+        key_is_half: true,
+        ask: Ask::Code,
+        ..Default::default()
+    })
+    .await;
+    let mut tab = Tab::open(&server, |o| {
+        let path = o.known_hosts.0.with_file_name("id");
+        key.save_new(&path).unwrap();
+        o.key = Some(path);
+    });
+    assert_eq!(tab.answer("123456").await, "Log in as me|One-time code:");
+    tab.connected().await;
+    assert_eq!(server.seen(), ["123456"]);
+});
+
+net_test!(a_server_that_ignores_a_tunnel_request_does_not_stop_the_tab, {
+    let server = TestServer::start(Setup { ignore_forwards: true, ..Default::default() }).await;
+    let port = free_port().await;
+    let mut tab = Tab::open(&server, |o| o.tunnels = vec![tunnel_to(TunnelKind::Remote, port, 1)]);
+    let t = tab.tunnel(|t| matches!(t.state, TunnelState::Failed(_))).await;
+    assert!(matches!(t.state, TunnelState::Failed(why) if why.contains("did not answer")));
 });
 
 net_test!(server_text_is_kept_apart_from_the_apps_own, {

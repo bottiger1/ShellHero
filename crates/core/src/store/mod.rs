@@ -377,6 +377,19 @@ impl Store {
         }
     }
 
+    /// Saves a password that just worked for `user` on `used`, with the username if there was none.
+    /// Returns false if the server is gone or now leads somewhere else.
+    pub fn save_password(&mut self, used: &Server, user: &str, password: Secret) -> bool {
+        let Some(s) = self.servers.iter_mut().find(|s| s.id == used.id) else { return false };
+        let same_user = s.username.is_empty() || s.username == user;
+        if s.host != used.host || s.port != used.port || !same_user {
+            return false;
+        }
+        s.username = user.to_owned();
+        s.password = Some(password);
+        true
+    }
+
     /// Every folder, including parents and those only named by a server, sorted.
     pub fn all_folders(&self) -> Vec<String> {
         let mut all = std::collections::BTreeSet::new();
@@ -487,6 +500,25 @@ mod tests {
         assert_eq!(s.servers_in("Job"), 1);
         s.delete_folder("Job/Asia");
         assert_eq!((s.servers.len(), s.all_folders().contains(&"Job".into())), (1, true));
+    }
+
+    #[test]
+    fn a_typed_password_is_saved_only_for_the_server_it_worked_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let used = Server { password: None, ..sample() };
+        s.servers = vec![used.clone()];
+        assert!(s.save_password(&used, "me", Secret::new("p").unwrap()));
+        assert_eq!((s.servers[0].username.as_str(), s.servers[0].password.is_some()), ("me", true));
+        for edited in [
+            Server { host: "other".into(), ..used.clone() },
+            Server { port: 23, ..used.clone() },
+            Server { username: "you".into(), ..used.clone() },
+        ] {
+            s.servers = vec![edited.clone()];
+            assert!(!s.save_password(&used, "me", Secret::new("p").unwrap()));
+            assert_eq!(s.servers, [edited]);
+        }
     }
 
     #[test]

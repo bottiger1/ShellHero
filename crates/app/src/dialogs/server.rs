@@ -66,7 +66,7 @@ pub fn edit(server: Server, new: bool, window: &mut Window, cx: &mut App) {
     };
     let focus = if form.server.host.is_empty() { form.host.clone() } else { form.name.clone() };
     let form = cx.new(|_| form);
-    super::show(if new { "New server" } else { "Edit server" }, 600., form, window, cx);
+    super::show(if new { "New server" } else { "Edit server" }, 600., form, ServerForm::save, window, cx);
     window.defer(cx, move |window, cx| focus.update(cx, |input, cx| input.focus(window, cx)));
 }
 

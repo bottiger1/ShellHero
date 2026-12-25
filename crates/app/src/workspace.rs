@@ -167,6 +167,12 @@ impl Workspace {
                 this.fill_tree(cx);
                 cx.notify();
             }),
+            // A dialog opened from a menu gives the keyboard back to the menu, which is gone.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.select(this.active, window, cx);
+                }
+            }),
         ];
         let (this, asking) = (cx.weak_entity(), Rc::new(Cell::new(false)));
         window.on_window_should_close(cx, move |window, cx| {
@@ -541,7 +547,11 @@ fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> Po
     }))
     .item(
         PopupMenuItem::new(if saved { "Edit server..." } else { "Save server..." })
-            .on_click(move |_, window, cx| dialogs::server::edit(server.clone(), !saved, window, cx)),
+            .on_click(move |_, window, cx| {
+                // The tab's copy is from when it connected. The saved one may have changed since.
+                let now = Shared::get(cx).store.server(&server.id).cloned().unwrap_or_else(|| server.clone());
+                dialogs::server::edit(now, !saved, window, cx);
+            }),
     )
     .separator()
     .item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {

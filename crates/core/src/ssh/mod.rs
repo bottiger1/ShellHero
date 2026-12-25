@@ -594,6 +594,8 @@ async fn session(
     while let Ok(command) = commands.try_recv() {
         match command {
             Command::Resize { cols: c, rows: r } => (cols, rows) = (c, r),
+            // Typed before login, so perhaps a password meant for a question that was not open yet.
+            Command::Input(_) => {}
             other => waiting.push(other),
         }
     }

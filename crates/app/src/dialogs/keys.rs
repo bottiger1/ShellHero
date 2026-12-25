@@ -78,7 +78,7 @@ fn form(window: &mut Window, cx: &mut App) -> KeysForm {
 pub fn open(window: &mut Window, cx: &mut App) {
     let form = form(window, cx);
     let form = cx.new(|_| form);
-    super::show("Keys", 600., form, window, cx);
+    super::show("Keys", 600., form, |_, _, _| {}, window, cx);
 }
 
 /// Lets the user choose a private key. A .ppk is converted first.
@@ -92,7 +92,7 @@ pub fn choose(window: &mut Window, cx: &mut App, chosen: impl Fn(PathBuf, &mut W
         form.done = Some(Rc::new(chosen));
         form.set_source(&path, window, cx);
         let form = cx.new(|_| form);
-        super::show("Convert this PuTTY key", 600., form, window, cx);
+        super::show("Convert this PuTTY key", 600., form, |_, _, _| {}, window, cx);
     });
 }
 

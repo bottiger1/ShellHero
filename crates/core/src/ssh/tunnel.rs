@@ -8,6 +8,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
     task::JoinSet,
+    time::timeout,
 };
 
 use super::{Client, socks};
@@ -104,6 +105,9 @@ fn listen_error(e: &std::io::Error, port: u16) -> String {
     }
 }
 
+/// How long the server may take to answer. The tab waits meanwhile.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
 impl Tunnels {
     pub(super) fn new(handle: Arc<Handle<Client>>, remotes: Remotes, notes: Notes, tunnels: Vec<Tunnel>) -> Self {
         let mut all = Self { handle, remotes, notes, entries: Vec::new(), next_id: 0 };
@@ -153,7 +157,7 @@ impl Tunnels {
             all.iter().position(|i| i.id == id).map(|i| all.remove(i))
         };
         if let Some(gone) = gone {
-            let _ = self.handle.cancel_tcpip_forward(gone.addr.clone(), gone.port).await;
+            let _ = timeout(PATIENCE, self.handle.cancel_tcpip_forward(gone.addr.clone(), gone.port)).await;
         }
     }
 
@@ -194,8 +198,13 @@ impl Tunnels {
             target_port: t.target_port,
             tasks: JoinSet::new(),
         });
-        match self.handle.tcpip_forward(addr, t.listen_port.into()).await {
-            Ok(chosen) => {
+        let answer = timeout(PATIENCE, self.handle.tcpip_forward(addr, t.listen_port.into())).await;
+        match answer {
+            Err(_) => {
+                self.remotes.lock().retain(|i| i.id != id);
+                Err("the server did not answer the request to listen".into())
+            }
+            Ok(Ok(chosen)) => {
                 if t.listen_port == 0
                     && let Some(i) = self.remotes.lock().iter_mut().find(|i| i.id == id)
                 {
@@ -203,7 +212,7 @@ impl Tunnels {
                 }
                 Ok(())
             }
-            Err(_) => {
+            Ok(Err(_)) => {
                 self.remotes.lock().retain(|i| i.id != id);
                 Err(format!(
                     "the server refused to listen on port {}. It may be in use, or not allowed",

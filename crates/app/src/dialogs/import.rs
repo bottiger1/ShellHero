@@ -44,7 +44,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
     let passphrases =
         plan.locked_keys.iter().map(|p| (p.clone(), secret("Passphrase", window, cx))).collect();
     let form = cx.new(|_| ImportForm { plan: Some(plan), passphrases, result: None });
-    super::show("Import from putty-nd", 700., form, window, cx);
+    super::show("Import from putty-nd", 700., form, |_, _, _| {}, window, cx);
 }
 
 impl ImportForm {

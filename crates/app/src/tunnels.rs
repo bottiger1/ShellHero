@@ -189,7 +189,7 @@ pub fn edit(
         done: Rc::new(done),
     };
     let form = cx.new(|_| form);
-    crate::dialogs::show(title, 520., form, window, cx);
+    crate::dialogs::show(title, 520., form, TunnelForm::accept, window, cx);
 }
 
 fn port(text: &str, name: &str) -> Result<u16, SharedString> {
@@ -218,6 +218,17 @@ impl TunnelForm {
             t.target_port = port(&value(&self.target_port, cx), "The target port")?;
         }
         Ok(t)
+    }
+
+    fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.read(cx) {
+            Ok(tunnel) => {
+                window.close_dialog(cx);
+                (self.done.clone())(tunnel, window, cx);
+            }
+            Err(e) => self.error = Some(e),
+        }
+        cx.notify();
     }
 }
 
@@ -273,14 +284,7 @@ impl Render for TunnelForm {
             .children(self.error.clone().map(|e| problem(e, cx)))
             .child(buttons().child(cancel()).child(
                 Button::new("ok").primary().label("OK").on_click(cx.listener(|this, _, window, cx| {
-                    match this.read(cx) {
-                        Ok(tunnel) => {
-                            window.close_dialog(cx);
-                            (this.done.clone())(tunnel, window, cx);
-                        }
-                        Err(e) => this.error = Some(e),
-                    }
-                    cx.notify();
+                    this.accept(window, cx);
                 })),
             ))
     }

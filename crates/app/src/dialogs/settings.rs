@@ -56,7 +56,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
         error: None,
     };
     let form = cx.new(|_| form);
-    super::show("Settings", 620., form, window, cx);
+    super::show("Settings", 620., form, SettingsForm::save, window, cx);
 }
 
 /// Reads a number in a range, naming the field when it does not fit.

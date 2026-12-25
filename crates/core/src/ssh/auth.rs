@@ -85,6 +85,7 @@ pub(super) async fn log_in(handle: &mut Handle<Client>, login: Login, events: &E
     let user = login.user.clone();
     let mut typed = Typed::default();
     // Asks which methods the server accepts. Some servers let this in outright.
+    let mut key_accepted = false;
     let mut methods = match handle.authenticate_none(&user).await? {
         AuthResult::Success => return Ok(typed),
         AuthResult::Failure { remaining_methods, .. } => remaining_methods,
@@ -103,6 +104,7 @@ pub(super) async fn log_in(handle: &mut Handle<Client>, login: Login, events: &E
         match handle.authenticate_publickey(&user, key).await? {
             AuthResult::Success => return Ok(typed),
             AuthResult::Failure { remaining_methods, partial_success } => {
+                key_accepted = partial_success;
                 if !partial_success {
                     events.notice("The server did not accept the private key.".into()).await;
                 }
@@ -141,7 +143,7 @@ pub(super) async fn log_in(handle: &mut Handle<Client>, login: Login, events: &E
     let mut attempt = 0;
     while attempt < TRIES {
         let next = if methods.contains(&MethodKind::KeyboardInteractive) && !no_questions {
-            let (next, asked) = questions(handle, &user, &mut saved, &mut typed, events).await?;
+            let (next, asked) = questions(handle, &user, key_accepted, &mut saved, &mut typed, events).await?;
             if !asked && let Some(remaining) = next {
                 no_questions = true;
                 methods = remaining;
@@ -176,6 +178,7 @@ pub(super) async fn log_in(handle: &mut Handle<Client>, login: Login, events: &E
 async fn questions(
     handle: &mut Handle<Client>,
     user: &str,
+    key_accepted: bool,
     saved: &mut Option<Zeroizing<String>>,
     typed: &mut Typed,
     events: &Events,
@@ -190,14 +193,14 @@ async fn questions(
         };
         asked |= !prompts.is_empty();
         // A single hidden question is almost always the password. Anything else might be a
-        // two-factor code, so the saved password must not be sent.
+        // two-factor code, so the saved password must not be sent. After a key it usually is one.
         let single_hidden = prompts.len() == 1 && !prompts[0].echo;
+        let is_password = single_hidden && prompts[0].prompt.to_lowercase().contains("password");
         let answers: Vec<Zeroizing<String>> = if prompts.is_empty() {
             Vec::new()
-        } else if let Some(password) = saved.take_if(|_| single_hidden) {
+        } else if let Some(password) = saved.take_if(|_| is_password || single_hidden && !key_accepted) {
             vec![password]
         } else {
-            let is_password = single_hidden && prompts[0].prompt.to_lowercase().contains("password");
             let shown = prompts
                 .into_iter()
                 .map(|p| Prompt { text: clean(&p.prompt), echo: p.echo })

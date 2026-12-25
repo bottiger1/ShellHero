@@ -82,7 +82,8 @@ pub struct TabView {
     asked: bool,
     waiting: Option<Task<()>>,
     asking: Option<Asking>,
-    save_offer: Option<Secret>,
+    /// The username and password that just worked.
+    save_offer: Option<(String, Secret)>,
     find: Option<FindBar>,
     composing: Option<String>,
     held: Option<term::Button>,
@@ -222,6 +223,17 @@ impl TabView {
         !matches!(self.status, Status::Closed(_))
     }
 
+    fn is_connected(&self) -> bool {
+        matches!(self.status, Status::Connected { .. })
+    }
+
+    /// Whether typing goes to this tab: its terminal or a field of its question.
+    fn has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        let field = |p: &(String, Entity<InputState>)| p.1.focus_handle(cx).is_focused(window);
+        self.focus.is_focused(window)
+            || matches!(&self.asking, Some(Asking::Prompts { prompts, .. }) if prompts.iter().any(field))
+    }
+
     pub fn session(&self, command: Command) {
         self.send(ToTab::Session(command));
     }
@@ -278,8 +290,9 @@ impl TabView {
                 Event::Connected(c) => {
                     self.status = Status::Connected { kex: c.kex, post_quantum: c.post_quantum };
                     let saved = Shared::get(cx).store.server(&self.server.id).is_some();
-                    self.save_offer = c.typed_password.filter(|_| saved);
-                    if self.asking.take().is_some() {
+                    self.save_offer = c.typed_password.filter(|_| saved).map(|p| (c.user, p));
+                    let had_keyboard = self.has_keyboard(window, cx);
+                    if self.asking.take().is_some() && had_keyboard {
                         self.focus.focus(window, cx);
                     }
                     self.changed(cx);
@@ -289,9 +302,10 @@ impl TabView {
                     self.changed(cx);
                 }
                 Event::Closed(end) => {
-                    let had_question = self.asking.is_some();
+                    // Not when the user is typing in another tab or a dialog.
+                    let had_keyboard = self.has_keyboard(window, cx);
                     self.closed(end, cx);
-                    if had_question {
+                    if had_keyboard {
                         self.focus.focus(window, cx);
                     }
                 }
@@ -301,7 +315,7 @@ impl TabView {
     }
 
     fn ask(&mut self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
-        let was_focused = self.focus.is_focused(window) || self.asking.is_some();
+        let was_focused = self.has_keyboard(window, cx);
         self.asking = Some(match question {
             Question::HostKey { host, kind, fingerprint, reply } => {
                 Asking::HostKey { host, kind, fingerprint, reply }
@@ -352,15 +366,13 @@ impl TabView {
     }
 
     fn save_password(&mut self, cx: &mut Context<Self>) {
-        let Some(password) = self.save_offer.take() else { return };
-        let id = self.server.id.clone();
-        let saved = Shared::change(cx, |store| {
-            if let Some(s) = store.servers.iter_mut().find(|s| s.id == id) {
-                s.password = Some(password);
-            }
-        });
+        let Some((user, password)) = self.save_offer.take() else { return };
+        let mut same = false;
+        let saved = Shared::change(cx, |store| same = store.save_password(&self.server, &user, password));
         if let Err(e) = saved {
             crate::alert(&e, cx);
+        } else if !same {
+            crate::alert("The password was not saved, because this server's address or username was changed after connecting.", cx);
         }
         cx.notify();
     }
@@ -538,6 +550,10 @@ impl TabView {
             }
             return;
         }
+        // Keys pressed before login must not end up in the shell. They may be a password.
+        if !self.is_connected() {
+            return;
+        }
         self.send(ToTab::Key(KeyPress { key: k.key.clone(), mods: mods(m), repeat: e.is_held }));
     }
 
@@ -546,7 +562,7 @@ impl TabView {
     }
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_open() && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+        if self.is_connected() && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
             self.send(ToTab::Paste(text));
         }
     }
@@ -826,7 +842,7 @@ fn scrollbar(frame: &Frame, outer: Bounds<Pixels>) -> Option<(Bounds<Pixels>, Bo
 impl Render for TabView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (measure, draw, menu) = (cx.entity(), cx.entity(), cx.entity());
-        let open = self.is_open();
+        let open = self.is_connected();
         let background = self
             .frame
             .as_ref()
@@ -912,7 +928,7 @@ impl EntityInputHandler for TabView {
     fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         self.composing = None;
         cx.notify();
-        if !text.is_empty() && self.is_open() {
+        if !text.is_empty() && self.is_connected() {
             self.send(ToTab::Text(text.to_owned()));
         }
     }

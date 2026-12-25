@@ -62,7 +62,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
         form.load(theme, window, cx);
         form
     });
-    super::show("Colours", 640., form, window, cx);
+    super::show("Colours", 640., form, |_, _, _| {}, window, cx);
 }
 
 impl ThemesForm {

@@ -22,17 +22,25 @@ use gpui_kit::{
 use sshtabs_core::store::Secret;
 
 /// Opens a dialog around a view, which closes itself with `window.close_dialog(cx)`.
+/// Enter in one of its fields runs `enter`.
 pub fn show<V: Render>(
     title: impl Into<SharedString>,
     width: f32,
     view: Entity<V>,
+    enter: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let title = title.into();
+    let (title, enter) = (title.into(), Rc::new(enter));
     window.open_dialog(cx, move |dialog, _, _| {
+        let (form, enter) = (view.clone(), enter.clone());
         dialog
             .title(title.clone())
+            // Without this, Enter closes the dialog and throws the form away.
+            .on_ok(move |_, window, cx| {
+                form.update(cx, |form, cx| enter(form, window, cx));
+                false
+            })
             .w(px(width))
             .margin_top(px(40.))
             // A stray click outside must not throw away what was typed.
@@ -91,7 +99,8 @@ pub fn ask_text(
         if first.replace(false) {
             input.focus_handle(cx).focus(window, cx);
         }
-        dialog.title(title.clone()).w(px(420.)).child(view.clone())
+        // Enter is handled by the field, which may want to stay open.
+        dialog.title(title.clone()).w(px(420.)).on_ok(|_, _, _| false).child(view.clone())
     });
 }
 
