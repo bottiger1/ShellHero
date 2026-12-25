@@ -3,7 +3,7 @@
 use std::{path::{Path, PathBuf}, rc::Rc};
 
 use gpui_kit::{
-    App, ClipboardItem, Context, Entity, Render, Window,
+    App, Context, Entity, Render, Window,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -327,7 +327,7 @@ impl Render for KeysForm {
                     .child(div().font_family("Consolas").child(shown.public.clone()))
                     .child(div().font_family("Consolas").child(shown.fingerprint.clone()))
                     .child(div().child(Button::new("copy-key").small().primary().label("Copy public key").on_click(
-                        move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())),
+                        move |_, _, cx| crate::shared::copy(copy.clone(), cx),
                     ))),
             );
         }

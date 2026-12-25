@@ -1,10 +1,10 @@
 //! The main window: saved servers, tabs and the status line.
 
-use std::{cell::Cell, collections::HashSet, rc::Rc};
+use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
 
 use gpui_kit::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, NoAction, Render, SharedString,
-    Subscription, Window, actions,
+    Subscription, Task, Window, actions,
     assets::IconName as Lucide,
     component::{
         ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
@@ -18,11 +18,11 @@ use gpui_kit::{
     },
     div, prelude::*, px,
 };
-use sshtabs_core::store::{Server, clean_folder, new_id, parse_address};
+use sshtabs_core::store::{Server, clean_folder, new_id};
 
 use crate::{
-    dialogs,
-    shared::Shared,
+    dialogs, overview,
+    shared::{Notice, Shared},
     tab::{self, Status, TabEvent, TabView},
     tunnels,
 };
@@ -55,8 +55,9 @@ pub fn init(cx: &mut App) {
 }
 
 struct OpenTab {
-    view: Entity<TabView>,
-    _events: Subscription,
+    /// Nothing for the list of tunnels.
+    view: Option<Entity<TabView>>,
+    _events: Option<Subscription>,
 }
 
 pub struct Workspace {
@@ -67,6 +68,8 @@ pub struct Workspace {
     tree: Entity<TreeState>,
     closed_folders: HashSet<SharedString>,
     focus: FocusHandle,
+    /// Shown in the status line until the task ends.
+    notice: Option<(SharedString, Task<()>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -134,7 +137,7 @@ fn tree_items(
     level("", folders, &servers, !search.is_empty(), closed)
 }
 
-fn label(s: &Server) -> String {
+pub fn label(s: &Server) -> String {
     if s.name.is_empty() { s.host.clone() } else { s.name.clone() }
 }
 
@@ -167,6 +170,18 @@ impl Workspace {
                 this.fill_tree(cx);
                 cx.notify();
             }),
+            cx.observe_global::<Notice>(|this, cx| {
+                let text = cx.global::<Notice>().0.clone();
+                let end = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(4)).await;
+                    let _ = this.update(cx, |this: &mut Self, cx| {
+                        this.notice = None;
+                        cx.notify();
+                    });
+                });
+                this.notice = Some((text, end));
+                cx.notify();
+            }),
             // A dialog opened from a menu gives the keyboard back to the menu, which is gone.
             cx.on_focus_lost(window, |this, window, cx| {
                 if !window.has_active_dialog(cx) {
@@ -177,7 +192,7 @@ impl Workspace {
         let (this, asking) = (cx.weak_entity(), Rc::new(Cell::new(false)));
         window.on_window_should_close(cx, move |window, cx| {
             let open = this
-                .read_with(cx, |this, cx| this.tabs.iter().filter(|t| t.view.read(cx).is_open()).count())
+                .read_with(cx, |this, cx| this.terminals().filter(|t| t.read(cx).is_open()).count())
                 .unwrap_or(0);
             if open == 0 {
                 return true;
@@ -215,6 +230,7 @@ impl Workspace {
             tree,
             closed_folders: HashSet::new(),
             focus: cx.focus_handle(),
+            notice: None,
             _subscriptions: subscriptions,
         };
         this.fill_tree(cx);
@@ -229,17 +245,36 @@ impl Workspace {
     }
 
     pub fn active(&self) -> Option<&Entity<TabView>> {
-        self.tabs.get(self.active).map(|t| &t.view)
+        self.tabs.get(self.active).and_then(|t| t.view.as_ref())
+    }
+
+    fn terminals(&self) -> impl Iterator<Item = &Entity<TabView>> {
+        self.tabs.iter().filter_map(|t| t.view.as_ref())
+    }
+
+    /// Opens the list of all tunnels, or goes to it.
+    fn show_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.tabs.iter().position(|t| t.view.is_none()).unwrap_or_else(|| {
+            self.tabs.push(OpenTab { view: None, _events: None });
+            self.tabs.len() - 1
+        });
+        self.select(index, window, cx);
+    }
+
+    pub fn show(&mut self, view: &Entity<TabView>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.tabs.iter().position(|t| t.view.as_ref() == Some(view)) {
+            self.select(i, window, cx);
+        }
     }
 
     pub fn open(&mut self, server: Server, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| TabView::new(server, window, cx));
         let events = cx.subscribe(&view, |_, _, _: &TabEvent, cx| cx.notify());
-        self.tabs.push(OpenTab { view, _events: events });
+        self.tabs.push(OpenTab { view: Some(view), _events: Some(events) });
         self.select(self.tabs.len() - 1, window, cx);
     }
 
-    fn open_saved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_saved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(server) = Shared::get(cx).store.server(id).cloned() {
             self.open(server, window, cx);
         }
@@ -253,7 +288,7 @@ impl Workspace {
                 view.update(cx, |view, cx| view.take_focus(window, cx));
             }
             None => {
-                window.set_window_title("SshTabs");
+                window.set_window_title(if self.tabs.is_empty() { "SshTabs" } else { "Tunnels - SshTabs" });
                 self.focus.focus(window, cx);
             }
         }
@@ -285,7 +320,21 @@ impl Workspace {
     }
 
     fn close_now(&mut self, view: &Entity<TabView>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(i) = self.tabs.iter().position(|t| t.view == *view) else { return };
+        if let Some(i) = self.tabs.iter().position(|t| t.view.as_ref() == Some(view)) {
+            self.remove(i, window, cx);
+        }
+    }
+
+    /// Closes the tab at this place, asking first when it is connected.
+    fn close_at(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.get(i).map(|t| t.view.clone()) {
+            Some(Some(view)) => self.close(&view, window, cx),
+            Some(None) => self.remove(i, window, cx),
+            None => {}
+        }
+    }
+
+    fn remove(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.remove(i);
         let active = if i < self.active { self.active - 1 } else { self.active };
         self.select(active, window, cx);
@@ -309,7 +358,7 @@ impl Workspace {
             window,
             cx,
             move |text, window, cx| {
-                let server = parse_address(text)?;
+                let server = Shared::settings(cx).quick_server(text)?;
                 window.close_dialog(cx);
                 this.update(cx, |this, cx| this.open(server, window, cx));
                 Ok(())
@@ -363,30 +412,35 @@ impl Workspace {
             })
             .context_menu(move |i, menu, _, cx| tab_menu(&this, i, menu, cx));
         bar.children(self.tabs.iter().enumerate().map(|(i, t)| {
-            let view = t.view.read(cx);
             let theme = cx.theme();
-            let color = match &view.status {
-                Status::Connecting => theme.warning,
-                Status::Connected { .. } => theme.success,
-                Status::Closed(_) => theme.muted_foreground,
+            let (title, sign) = match &t.view {
+                Some(view) => {
+                    let view = view.read(cx);
+                    let color = match &view.status {
+                        Status::Connecting => theme.warning,
+                        Status::Connected { .. } => theme.success,
+                        Status::Closed(_) => theme.muted_foreground,
+                    };
+                    (view.title(), div().size_2().rounded_full().bg(color))
+                }
+                None => ("Tunnels".into(), div().child(Icon::new(Lucide::Cable).xsmall())),
             };
-            let (close, middle) = (t.view.clone(), t.view.clone());
             let (this, that) = (cx.entity(), cx.entity());
             Tab::new()
-                .label(view.title())
-                .prefix(div().ml_2().size_2().rounded_full().bg(color))
+                .label(title)
+                .prefix(sign.ml_2())
                 .suffix(
                     div().mr_1().child(
                         Button::new(("close-tab", i)).ghost().xsmall().icon(IconName::Close).tooltip("Close").on_click(
                             move |_, window, cx| {
                                 cx.stop_propagation();
-                                this.update(cx, |this, cx| this.close(&close, window, cx));
+                                this.update(cx, |this, cx| this.close_at(i, window, cx));
                             },
                         ),
                     ),
                 )
                 .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
-                    that.update(cx, |this, cx| this.close(&middle, window, cx));
+                    that.update(cx, |this, cx| this.close_at(i, window, cx));
                 })
         }))
     }
@@ -430,12 +484,33 @@ impl Workspace {
         let button = |id: &'static str, icon: Lucide, label: &'static str| {
             Button::new(id).ghost().small().icon(icon).label(label)
         };
+        // A button as wide as its cell would centre its words.
+        let left = |button: Button| div().flex().child(button);
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
+            .child(
+                div()
+                    .px_1()
+                    .pt_1()
+                    .grid()
+                    .grid_cols(2)
+                    .child(left(button("add", Lucide::Plus, "Server").on_click(|_, window, cx| {
+                        dialogs::server::edit(Shared::settings(cx).new_server(), true, window, cx);
+                    })))
+                    .child(left(button("overview", Lucide::Cable, "Tunnels").on_click(
+                        cx.listener(|this, _, window, cx| this.show_overview(window, cx)),
+                    )))
+                    .child(left(button("keys", Lucide::KeyRound, "Keys").on_click(|_, window, cx| {
+                        dialogs::keys::open(window, cx);
+                    })))
+                    .child(left(button("settings", Lucide::Settings, "Settings").on_click(|_, window, cx| {
+                        dialogs::settings::open(window, cx);
+                    }))),
+            )
             .child(div().p_2().child(Input::new(&self.search).small().prefix(IconName::Search).cleanable(true)))
             .child(
                 div()
@@ -463,29 +538,13 @@ impl Workspace {
                         servers.into_any_element()
                     }),
             )
-            .child(
-                div()
-                    .p_1()
-                    .flex()
-                    .flex_wrap()
-                    .border_t_1()
-                    .border_color(cx.theme().sidebar_border)
-                    .child(button("add", Lucide::Plus, "Server").on_click(|_, window, cx| {
-                        dialogs::server::edit(Server::default(), true, window, cx);
-                    }))
-                    .child(button("keys", Lucide::KeyRound, "Keys").on_click(|_, window, cx| {
-                        dialogs::keys::open(window, cx);
-                    }))
-                    .child(button("settings", Lucide::Settings, "Settings").on_click(|_, window, cx| {
-                        dialogs::settings::open(window, cx);
-                    })),
-            )
     }
 
-    fn render_status(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let view = self.active()?.read(cx);
+    fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let view = self.active().map(|view| view.read(cx));
         let theme = cx.theme();
-        let (icon, color, text) = match &view.status {
+        let (icon, color, text) = match view.map_or(&Status::Connecting, |v| &v.status) {
+            _ if view.is_none() => (None, theme.muted_foreground, String::new()),
             Status::Connecting => (None, theme.muted_foreground, "Connecting...".to_string()),
             Status::Connected { kex, post_quantum: true } => {
                 (Some(Lucide::ShieldCheck), theme.success, format!("Connected with post-quantum encryption ({kex})"))
@@ -495,8 +554,17 @@ impl Workspace {
             }
             Status::Closed(_) => (None, theme.muted_foreground, "Not connected".to_string()),
         };
-        let tunnels = tunnels::summary(&view.tunnels).unwrap_or_else(|| "Tunnels".into());
-        Some(
+        let tunnels = view.map(|v| tunnels::summary(&v.tunnels).unwrap_or_else(|| "Tunnels".into()));
+        let notice = self.notice.as_ref().map(|(text, _)| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .text_color(theme.foreground)
+                .child(Icon::new(IconName::Check).xsmall().text_color(theme.success))
+                .child(text.clone())
+        });
             div()
                 .flex()
                 .flex_none()
@@ -511,20 +579,26 @@ impl Workspace {
                 .text_color(theme.muted_foreground)
                 .children(icon.map(|i| Icon::new(i).xsmall().text_color(color)))
                 .child(div().flex_1().truncate().child(text))
-                .child(
-                    Button::new("tunnels").ghost().xsmall().label(tunnels).selected(self.show_tunnels).on_click(
+                .children(notice)
+                .children(tunnels.map(|label| {
+                    Button::new("tunnels").ghost().xsmall().label(label).selected(self.show_tunnels).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.show_tunnels ^= true;
                             cx.notify();
                         }),
-                    ),
-                ),
-        )
+                    )
+                }))
     }
 }
 
 fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> PopupMenu {
     let Some(view) = this.read(cx).tabs.get(i).map(|t| t.view.clone()) else { return menu };
+    let Some(view) = view else {
+        let this = this.clone();
+        return menu.item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
+            this.update(cx, |this, cx| this.close_at(i, window, cx));
+        }));
+    };
     let tab = view.read(cx);
     let saved = Shared::get(cx).store.server(&tab.server.id).is_some();
     let (open, server) = (tab.is_open(), tab.server.clone());
@@ -620,7 +694,7 @@ fn row_menu(
         Row::Folder(path) => {
             let (inside, new, rename, delete) = (path.clone(), path.clone(), path.clone(), path);
             menu.item(PopupMenuItem::new("New server here...").on_click(move |_, window, cx| {
-                let server = Server { folder: inside.clone(), ..Default::default() };
+                let server = Server { folder: inside.clone(), ..Shared::settings(cx).new_server() };
                 dialogs::server::edit(server, true, window, cx);
             }))
             .item(PopupMenuItem::new("New folder here...").on_click(move |_, window, cx| {
@@ -676,6 +750,10 @@ impl Render for Workspace {
         let hidden = Shared::settings(cx).sidebar_hidden;
         let content = match self.active() {
             Some(view) => div().flex_1().min_h_0().child(view.clone()),
+            None if !self.tabs.is_empty() => {
+                let tabs = self.terminals().cloned().collect();
+                div().flex_1().min_h_0().child(overview::page(&cx.entity(), tabs, cx))
+            }
             None => div().flex_1().flex().flex_col().items_center().justify_center().gap_2().child(dialogs::hint(
                 "Double-click a server to connect, or press Ctrl+Shift+T for a quick connection.",
                 cx,
@@ -689,7 +767,7 @@ impl Render for Workspace {
             .child(self.render_tabs(cx))
             .child(content)
             .children(panel)
-            .children(self.render_status(cx));
+            .child(self.render_status(cx));
         div()
             .size_full()
             .key_context("Workspace")
@@ -698,9 +776,7 @@ impl Render for Workspace {
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &QuickConnect, window, cx| this.quick_connect(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                if let Some(view) = this.active().cloned() {
-                    this.close(&view, window, cx);
-                }
+                this.close_at(this.active, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| this.step(-1, window, cx)))

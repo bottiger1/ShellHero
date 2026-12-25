@@ -1,21 +1,27 @@
 //! Settings for the whole app.
 
 use gpui_kit::{
-    App, Context, Entity, Render, SharedString, Window,
+    App, Bounds, Context, Entity, Render, SharedString, Window, canvas,
     component::{
-        Sizable as _, WindowExt as _,
+        ActiveTheme as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
     },
-    div, prelude::*, px,
+    div, point, prelude::*, px,
 };
-use sshtabs_core::store::{Drawing, PqMode, Settings};
+use sshtabs_core::{
+    store::{Drawing, PqMode, Server, Settings, Theme},
+    term::{Frame, MAX_HISTORY_BYTES, Term, history_bytes, most_history_lines},
+};
 
 use super::{
     SecretField, buttons, cancel, choices, column, dropdown, heading, hint, line, problem, row,
     server::{key_file, key_row}, text, value,
 };
-use crate::shared::Shared;
+use crate::{
+    shared::Shared,
+    terminal_view::{Painter, hsla},
+};
 
 /// Fonts whose letters all have the same width, of those installed.
 const FONTS: [&str; 16] = [
@@ -35,8 +41,18 @@ struct SettingsForm {
     screen: Entity<InputState>,
     background: Entity<InputState>,
     battery: Entity<InputState>,
+    preview: Option<(Theme, Box<Frame>)>,
+    painter: Option<(String, f32, Painter)>,
     error: Option<String>,
 }
+
+/// What the font preview shows: easily confused characters, boxes, bold and colours.
+const SAMPLE: &str = "\x1b[?25l\x1b[32mme@web-1\x1b[0m:\x1b[34m~/site\x1b[0m$ ls -la\r\n\
+    drwxr-xr-x  2 me me 4096 \x1b[1;34mimages\x1b[0m\r\n\
+    0O 1lI| 5S 8B {}[]() <= != => -> \x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m\r\n\
+    ┌──────┬──────┐ \x1b[31mred \x1b[33myellow \x1b[36mcyan\x1b[0m\r\n\
+    └──────┴──────┘ äöü ñ ß € █▓▒░";
+const SAMPLE_ROWS: u16 = 5;
 
 pub fn open(window: &mut Window, cx: &mut App) {
     let s = Shared::settings(cx).clone();
@@ -53,10 +69,12 @@ pub fn open(window: &mut Window, cx: &mut App) {
         background: text(&limit(s.frame_limits.background), "No extra limit", window, cx),
         battery: text(&limit(s.frame_limits.battery), "No extra limit", window, cx),
         settings: s,
+        preview: None,
+        painter: None,
         error: None,
     };
     let form = cx.new(|_| form);
-    super::show("Settings", 620., form, SettingsForm::save, window, cx);
+    super::show("Settings", 860., form, SettingsForm::save, window, cx);
 }
 
 /// Reads a number in a range, naming the field when it does not fit.
@@ -91,9 +109,11 @@ impl SettingsForm {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = self.read(cx).and_then(|new| {
             Shared::change(cx, |store| {
-                // The colours are changed in their own window, which may have been used meanwhile.
-                let theme = store.settings.theme.clone();
-                store.settings = Settings { theme, ..new };
+                // These are changed in their own windows, which may have been used meanwhile.
+                let old = &store.settings;
+                let (theme, rejected_methods) = (old.theme.clone(), old.rejected_methods.clone());
+                let server_defaults = old.server_defaults.clone();
+                store.settings = Settings { theme, rejected_methods, server_defaults, ..new };
             })
         });
         match result {
@@ -101,6 +121,66 @@ impl SettingsForm {
             Err(e) => self.error = Some(e),
         }
         cx.notify();
+    }
+
+    /// Draws the sample the way a terminal would. Nothing while the size makes no sense.
+    fn font_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        let typed = value(&self.font, cx);
+        let family = if typed.is_empty() { Settings::default().font } else { typed };
+        let points = number(&value(&self.font_size, cx), "", 5., 72.).ok()?;
+        let fresh = |(f, p, painter): &(String, f32, Painter)| *f == family && *p == points && !painter.is_stale(window);
+        if !self.painter.as_ref().is_some_and(fresh) {
+            self.painter = Some((family.clone(), points, Painter::new(family.clone(), points, window)));
+        }
+        let theme = Shared::get(cx).store.theme_for(&Server::default());
+        if self.preview.as_ref().is_none_or(|(t, _)| *t != theme) {
+            let mut term = Term::new(60, SAMPLE_ROWS, 0).ok()?;
+            term.set_theme(&theme).ok()?;
+            term.write(SAMPLE.as_bytes());
+            self.preview = Some((theme.clone(), Box::new(term.frame().ok()?)));
+        }
+        let cell = self.painter.as_ref()?.2.cell;
+        let installed = cx.text_system().all_font_names().iter().any(|n| n.eq_ignore_ascii_case(&family));
+        let this = cx.entity();
+        let sample = canvas(
+            |_, _, _| (),
+            move |area, (), window, cx| {
+                this.update(cx, |this, cx| {
+                    if let (Some((_, frame)), Some((_, _, painter))) = (&this.preview, &mut this.painter) {
+                        let area = Bounds::new(area.origin + point(px(10.), px(8.)), area.size);
+                        painter.paint(frame, area, false, None, window, cx);
+                    }
+                });
+            },
+        );
+        Some(
+            column()
+                .gap_1()
+                .child(
+                    div()
+                        .h((cell.height * f32::from(SAMPLE_ROWS) + px(16.)).min(px(240.)))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(hsla(theme.background))
+                        .child(sample.size_full()),
+                )
+                .when(!installed, |d| {
+                    d.child(div().text_sm().text_color(cx.theme().warning).child(format!(
+                        "{family} is not installed on this PC, so another font is shown instead."
+                    )))
+                }),
+        )
+    }
+
+    /// How much memory the scrollback would take in a window as wide as this one.
+    fn memory_use(&self, window: &Window, cx: &App) -> Option<String> {
+        let lines = number(&value(&self.scrollback, cx), "", 0, 1_000_000).ok()?;
+        let cell = f32::from(self.painter.as_ref()?.2.cell.width);
+        let sidebar = if self.settings.sidebar_hidden { 0. } else { 240. };
+        let cols = ((f32::from(window.viewport_size().width) - sidebar) / cell).clamp(20., 1000.) as u16;
+        Some(memory_text(cols, lines))
     }
 
     fn limit_row(
@@ -127,6 +207,19 @@ impl SettingsForm {
     }
 }
 
+fn memory_text(cols: u16, lines: usize) -> String {
+    let bytes = history_bytes(cols, lines);
+    let mb = |b: usize| b.div_ceil(1 << 20);
+    if bytes >= MAX_HISTORY_BYTES {
+        let most = most_history_lines(cols) / 1000 * 1000;
+        return format!(
+            "About {} MB of memory for each tab once full. That is the most a tab may use, so at {cols} columns only the last {most} lines or so are kept.",
+            mb(bytes)
+        );
+    }
+    format!("About {} MB of memory for each tab once full, at {cols} columns. Wider windows use more.", mb(bytes))
+}
+
 impl Render for SettingsForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
@@ -149,6 +242,13 @@ impl Render for SettingsForm {
             PqMode::Require => "Refuses servers that do not have post-quantum encryption.",
             PqMode::Off => "Never offers it. Only for servers that misbehave.",
         };
+        let preview = self.font_preview(window, cx);
+        let memory = self.memory_use(window, cx);
+        let rejected = match Shared::settings(cx).rejected_methods.len() {
+            0 => "All are allowed.".to_string(),
+            1 => "1 is rejected.".into(),
+            n => format!("{n} are rejected."),
+        };
         let restart = self.settings.drawing != Shared::settings(cx).drawing;
         let form = column()
             .pr_2()
@@ -169,6 +269,20 @@ impl Render for SettingsForm {
             ))
             .child(row("", hint(explain, cx)))
             .child(row(
+                "Methods",
+                line()
+                    .child(Button::new("methods").small().outline().label("Choose encryption methods...").on_click(
+                        |_, window, cx| super::methods::open(window, cx),
+                    ))
+                    .child(hint(rejected, cx)),
+            ))
+            .child(row(
+                "New servers",
+                line().child(Button::new("defaults").small().outline().label("Choose defaults...").on_click(
+                    |_, window, cx| super::server::edit_defaults(window, cx),
+                )),
+            ))
+            .child(row(
                 "Keepalive",
                 line().child(short(&self.keepalive)).child(div().text_sm().child("seconds, 0 for off")),
             ))
@@ -183,10 +297,12 @@ impl Render for SettingsForm {
                     .child(div().text_sm().child("Size"))
                     .child(div().w(px(70.)).child(small(&self.font_size)))
             }))
+            .children(preview.map(|p| row("Preview", p)))
             .child(row(
                 "Scrollback",
                 line().child(short(&self.scrollback)).child(div().text_sm().child("lines, for new tabs")),
             ))
+            .children(memory.map(|text| row("", hint(text, cx))))
             .child(row(
                 "Colours",
                 line().child(Button::new("colours").small().outline().label("Choose colours...").on_click(
@@ -223,7 +339,15 @@ impl Render for SettingsForm {
         );
         let footer = column()
             .children(self.error.clone().map(|e| problem(e, cx)))
-            .child(buttons().child(cancel()).child(save));
+            .child(
+                buttons()
+                    .child(Button::new("about").label("About...").on_click(|_, window, cx| {
+                        super::about::open(window, cx);
+                    }))
+                    .child(div().flex_1())
+                    .child(cancel())
+                    .child(save),
+            );
         super::sheet(form, footer, window)
     }
 }
@@ -231,6 +355,13 @@ impl Render for SettingsForm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_is_described() {
+        assert!(memory_text(120, 10_000).starts_with("About 12 MB"), "{}", memory_text(120, 10_000));
+        assert!(memory_text(300, 1_000_000).contains("the most a tab may use"));
+        assert!(memory_text(120, 0).starts_with("About 1 MB"));
+    }
 
     #[test]
     fn numbers() {

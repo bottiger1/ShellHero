@@ -1,4 +1,4 @@
-//! Saved servers, settings and themes, kept as JSON in one folder.
+//! Saved servers, settings and themes, kept as JSON in one file.
 
 mod secret;
 mod theme;
@@ -96,6 +96,10 @@ pub struct Server {
     pub password: Option<Secret>,
     pub key: KeyChoice,
     pub key_passphrase: Option<Secret>,
+    /// Off: the username and password are kept but asked for each time.
+    pub fill_login: bool,
+    /// Off: the key is kept but not used.
+    pub use_key: bool,
     pub tunnels: Vec<Tunnel>,
     pub proxy: Option<Proxy>,
     /// `None` uses the global setting.
@@ -117,6 +121,8 @@ impl Default for Server {
             password: None,
             key: KeyChoice::Default,
             key_passphrase: None,
+            fill_login: true,
+            use_key: true,
             tunnels: Vec::new(),
             proxy: None,
             post_quantum: None,
@@ -146,6 +152,10 @@ pub struct Settings {
     pub default_key: Option<PathBuf>,
     pub default_key_passphrase: Option<Secret>,
     pub post_quantum: PqMode,
+    /// Names of encryption, key exchange, integrity and server key methods never to use.
+    pub rejected_methods: Vec<String>,
+    /// What a new server starts with. Its name, host and tunnels are not used.
+    pub server_defaults: Option<Server>,
     pub theme: String,
     pub font: String,
     pub font_size: f32,
@@ -166,6 +176,8 @@ impl Default for Settings {
             default_key: None,
             default_key_passphrase: None,
             post_quantum: PqMode::Prefer,
+            rejected_methods: Vec::new(),
+            server_defaults: None,
             theme: DEFAULT_THEME.into(),
             font: "Consolas".into(),
             font_size: 11.,
@@ -180,18 +192,40 @@ impl Default for Settings {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-struct ServerFile {
-    folders: Vec<String>,
-    servers: Vec<Server>,
-    #[serde(flatten)]
-    extra: Map<String, Value>,
+impl Settings {
+    /// A server as it is before anything is typed.
+    pub fn new_server(&self) -> Server {
+        Server {
+            id: new_id(),
+            name: String::new(),
+            host: String::new(),
+            tunnels: Vec::new(),
+            ..self.server_defaults.clone().unwrap_or_default()
+        }
+    }
+
+    /// Reads `user@host:port` for a connection that is not saved. What was left out comes from
+    /// the defaults, except the password: that must not go to whatever address was typed.
+    pub fn quick_server(&self, text: &str) -> Result<Server, String> {
+        let typed = read_address(text)?;
+        let mut s = Server { host: typed.host, password: None, ..self.new_server() };
+        if let Some(port) = typed.port {
+            s.port = port;
+        }
+        if !typed.user.is_empty() {
+            (s.username, s.fill_login) = (typed.user, true);
+        }
+        Ok(s)
+    }
 }
 
+/// Everything, as it is on disk.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-struct ThemeFile {
+struct DataFile {
+    settings: Settings,
+    folders: Vec<String>,
+    servers: Vec<Server>,
     themes: Vec<Theme>,
     #[serde(flatten)]
     extra: Map<String, Value>,
@@ -218,13 +252,12 @@ pub struct Store {
     pub folders: Vec<String>,
     /// The user's own themes. See [`Store::themes`] for all of them.
     pub custom_themes: Vec<Theme>,
-    server_extra: Map<String, Value>,
-    theme_extra: Map<String, Value>,
-    saved: [Option<String>; 3],
+    extra: Map<String, Value>,
+    saved: Option<String>,
 }
 
 impl std::fmt::Debug for Store {
-    // Leaves out `saved`, which holds the files as written.
+    // Leaves out `saved`, which holds the file as written.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Store")
             .field("settings", &self.settings)
@@ -233,7 +266,9 @@ impl std::fmt::Debug for Store {
     }
 }
 
-const FILES: [&str; 3] = ["settings.json", "servers.json", "themes.json"];
+const FILE: &str = "SshTabs.json";
+/// Version 0.1 kept these in `%APPDATA%\SshTabs`.
+const OLD_FILES: [&str; 3] = ["settings.json", "servers.json", "themes.json"];
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -282,25 +317,47 @@ fn replace(file: &Path, text: &str) -> std::io::Result<()> {
 }
 
 impl Store {
-    /// `%APPDATA%\SshTabs`
+    /// The folder the program is in.
     pub fn default_dir() -> PathBuf {
-        std::env::var_os("APPDATA").map_or_else(|| ".".into(), PathBuf::from).join("SshTabs")
+        let exe = std::env::current_exe().ok();
+        exe.as_deref().and_then(Path::parent).unwrap_or(Path::new(".")).to_owned()
+    }
+
+    /// Where earlier versions kept their files.
+    pub fn old_dir() -> Option<PathBuf> {
+        std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("SshTabs"))
     }
 
     pub fn open(dir: &Path) -> Result<Self, StoreError> {
-        let (settings, s0) = load::<Settings>(&dir.join(FILES[0]))?;
-        let (servers, s1) = load::<ServerFile>(&dir.join(FILES[1]))?;
-        let (themes, s2) = load::<ThemeFile>(&dir.join(FILES[2]))?;
-        Ok(Self {
+        let (data, saved) = load::<DataFile>(&dir.join(FILE))?;
+        Ok(Self::with(dir, data, saved))
+    }
+
+    /// Like [`Store::open`], but the first time takes over what an earlier version kept in `old`.
+    /// The old files stay as they are.
+    pub fn open_or_take_over(dir: &Path, old: &Path) -> Result<Self, StoreError> {
+        let store = Self::open(dir)?;
+        if store.saved.is_some() {
+            return Ok(store);
+        }
+        let settings = load::<Settings>(&old.join(OLD_FILES[0]))?.0;
+        let mut data = load::<DataFile>(&old.join(OLD_FILES[1]))?.0;
+        let themes = load::<DataFile>(&old.join(OLD_FILES[2]))?.0;
+        (data.settings, data.themes) = (settings, themes.themes);
+        data.extra.extend(themes.extra);
+        Ok(Self::with(dir, data, None))
+    }
+
+    fn with(dir: &Path, data: DataFile, saved: Option<String>) -> Self {
+        Self {
             dir: dir.into(),
-            settings,
-            servers: servers.servers,
-            folders: servers.folders,
-            custom_themes: themes.themes,
-            server_extra: servers.extra,
-            theme_extra: themes.extra,
-            saved: [s0, s1, s2],
-        })
+            settings: data.settings,
+            servers: data.servers,
+            folders: data.folders,
+            custom_themes: data.themes,
+            extra: data.extra,
+            saved,
+        }
     }
 
     /// Puts the previous copy back. The damaged file is kept with `.damaged` added.
@@ -313,34 +370,27 @@ impl Store {
         Ok(())
     }
 
-    /// Writes whatever changed, keeping one previous copy of each file.
+    /// Writes the file if anything changed, keeping one previous copy.
     pub fn save(&mut self) -> Result<(), StoreError> {
-        let texts = [
-            serde_json::to_string_pretty(&self.settings),
-            serde_json::to_string_pretty(&ServerFile {
-                folders: self.folders.clone(),
-                servers: self.servers.clone(),
-                extra: self.server_extra.clone(),
-            }),
-            serde_json::to_string_pretty(&ThemeFile {
-                themes: self.custom_themes.clone(),
-                extra: self.theme_extra.clone(),
-            }),
-        ];
-        for ((name, text), saved) in FILES.iter().zip(texts).zip(&mut self.saved) {
-            let text = text.expect("settings always convert to JSON");
-            if saved.as_ref() == Some(&text) {
-                continue;
-            }
-            let file = self.dir.join(name);
-            let io = |source| StoreError::Io { file: file.clone(), source };
-            fs::create_dir_all(&self.dir).map_err(io)?;
-            if let Some(previous) = saved.as_ref() {
-                replace(&with_suffix(&file, ".bak"), previous).map_err(io)?;
-            }
-            replace(&file, &text).map_err(io)?;
-            *saved = Some(text);
+        let data = DataFile {
+            settings: self.settings.clone(),
+            folders: self.folders.clone(),
+            servers: self.servers.clone(),
+            themes: self.custom_themes.clone(),
+            extra: self.extra.clone(),
+        };
+        let text = serde_json::to_string_pretty(&data).expect("settings always convert to JSON");
+        if self.saved.as_ref() == Some(&text) {
+            return Ok(());
         }
+        let file = self.dir.join(FILE);
+        let io = |source| StoreError::Io { file: file.clone(), source };
+        fs::create_dir_all(&self.dir).map_err(io)?;
+        if let Some(previous) = &self.saved {
+            replace(&with_suffix(&file, ".bak"), previous).map_err(io)?;
+        }
+        replace(&file, &text).map_err(io)?;
+        self.saved = Some(text);
         Ok(())
     }
 
@@ -412,7 +462,8 @@ impl Store {
         }
         // Keep the parents, which may only exist because of this folder.
         self.folders = self.all_folders();
-        for path in self.folders.iter_mut().chain(self.servers.iter_mut().map(|s| &mut s.folder)) {
+        let defaults = self.settings.server_defaults.iter_mut();
+        for path in self.folders.iter_mut().chain(self.servers.iter_mut().chain(defaults).map(|s| &mut s.folder)) {
             if inside(path, from) {
                 *path = format!("{to}{}", &path[from.len()..]);
             }
@@ -430,6 +481,9 @@ impl Store {
         self.folders = self.all_folders();
         self.folders.retain(|f| !inside(f, folder));
         self.servers.retain(|s| !inside(&s.folder, folder));
+        if let Some(s) = self.settings.server_defaults.as_mut().filter(|s| inside(&s.folder, folder)) {
+            s.folder.clear();
+        }
     }
 }
 
@@ -442,9 +496,17 @@ pub fn clean_folder(path: &str) -> String {
     path.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Address {
+    /// Empty when left out.
+    pub user: String,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
 /// Reads `user@host:port`, where user and port may be left out. IPv6 addresses with a port
 /// need brackets.
-pub fn parse_address(text: &str) -> Result<Server, String> {
+pub fn read_address(text: &str) -> Result<Address, String> {
     let text = text.trim();
     let text = text.strip_prefix("ssh://").unwrap_or(text).trim_end_matches('/');
     // The host cannot hold an @, but some usernames do.
@@ -461,11 +523,10 @@ pub fn parse_address(text: &str) -> Result<Server, String> {
     if host.is_empty() || host.contains(char::is_whitespace) {
         return Err("Type a server name or address, such as me@example.com:22.".into());
     }
-    let port = match port {
-        None => 22,
-        Some(p) => p.parse().ok().filter(|p| *p > 0).ok_or("The port must be a number from 1 to 65535.")?,
-    };
-    Ok(Server { host: host.into(), port, username: user.into(), ..Default::default() })
+    let port = port
+        .map(|p| p.parse().ok().filter(|p| *p > 0).ok_or("The port must be a number from 1 to 65535."))
+        .transpose()?;
+    Ok(Address { user: user.into(), host: host.into(), port })
 }
 
 #[cfg(test)]
@@ -523,7 +584,7 @@ mod tests {
 
     #[test]
     fn addresses() {
-        let parse = |t: &str| parse_address(t).map(|s| (s.username, s.host, s.port));
+        let parse = |t: &str| read_address(t).map(|a| (a.user, a.host, a.port.unwrap_or(22)));
         let ok = |u: &str, h: &str, p| Ok((u.to_string(), h.to_string(), p));
         assert_eq!(parse("example.com"), ok("", "example.com", 22));
         assert_eq!(parse(" me@example.com:2222 "), ok("me", "example.com", 2222));
@@ -534,6 +595,51 @@ mod tests {
         for bad in ["", "me@", "a b", "host:0", "host:99999", "host:x", "[::1"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn new_servers_start_from_the_defaults() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.new_server().port, 22);
+        let template = Server { port: 2222, username: "admin".into(), use_key: false, ..sample() };
+        settings.server_defaults = Some(template);
+        let (a, b) = (settings.new_server(), settings.new_server());
+        assert_ne!(a.id, b.id);
+        assert_eq!((a.name.as_str(), a.host.as_str(), a.tunnels.len()), ("", "", 0));
+        assert_eq!((a.port, a.username.as_str(), a.use_key), (2222, "admin", false));
+        assert!(a.password.is_some());
+    }
+
+    #[test]
+    fn quick_connect_uses_the_defaults_for_what_was_not_typed() {
+        let mut settings = Settings::default();
+        settings.server_defaults =
+            Some(Server { port: 2222, username: "admin".into(), fill_login: false, ..sample() });
+        let quick = |text| settings.quick_server(text).unwrap();
+        let s = quick("box");
+        assert_eq!((s.host.as_str(), s.port, s.username.as_str(), s.fill_login), ("box", 2222, "admin", false));
+        let s = quick("me@box:22");
+        assert_eq!((s.port, s.username.as_str(), s.fill_login), (22, "me", true));
+        // A saved password must not go to whatever address was typed.
+        assert!(s.password.is_none());
+    }
+
+    #[test]
+    fn folder_changes_reach_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.settings.server_defaults = Some(Server { folder: "Work/web".into(), ..Default::default() });
+        s.folders = vec!["Work/web".into()];
+        s.rename_folder("Work", "Job");
+        assert_eq!(s.settings.new_server().folder, "Job/web");
+        s.delete_folder("Job");
+        assert_eq!(s.settings.new_server().folder, "");
+    }
+
+    #[test]
+    fn older_files_keep_logging_in_automatically() {
+        let s: Server = serde_json::from_str(r#"{"host":"h","username":"me"}"#).unwrap();
+        assert!(s.fill_login && s.use_key);
     }
 
     #[test]
@@ -556,7 +662,7 @@ mod tests {
         let mut s = Store::open(dir.path()).unwrap();
         s.servers.push(sample());
         s.save().unwrap();
-        let text = fs::read_to_string(dir.path().join("servers.json")).unwrap();
+        let text = fs::read_to_string(dir.path().join("SshTabs.json")).unwrap();
         assert!(!text.contains("correct") && !text.contains(&BASE64_STANDARD.encode("correct horse é")));
         let debug = format!("{s:?}");
         assert!(debug.contains("***") && !debug.contains("correct"));
@@ -576,7 +682,7 @@ mod tests {
     #[test]
     fn damaged_file_is_left_alone_and_backup_restores() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("servers.json");
+        let file = dir.path().join("SshTabs.json");
         let mut s = Store::open(dir.path()).unwrap();
         s.servers.push(sample());
         s.save().unwrap();
@@ -587,24 +693,56 @@ mod tests {
             let Err(StoreError::Damaged { file: f, backup: Some(b), .. }) = Store::open(dir.path()) else {
                 panic!("expected a damaged file with a backup");
             };
-            assert_eq!((f, b), (file.clone(), dir.path().join("servers.json.bak")));
+            assert_eq!((f, b), (file.clone(), dir.path().join("SshTabs.json.bak")));
             assert_eq!(fs::read_to_string(&file).unwrap(), broken);
         }
         Store::restore_backup(&file).unwrap();
         assert_eq!(Store::open(dir.path()).unwrap().servers.len(), 1);
-        assert!(dir.path().join("servers.json.damaged").exists());
+        assert!(dir.path().join("SshTabs.json.damaged").exists());
     }
 
     #[test]
     fn unknown_fields_survive() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("servers.json");
+        let file = dir.path().join("SshTabs.json");
         fs::write(&file, r#"{"later": 1, "servers": [{"id": "a", "name": "x", "future": [2]}]}"#).unwrap();
         let mut s = Store::open(dir.path()).unwrap();
         s.servers[0].name = "y".into();
         s.save().unwrap();
         let v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!((&v["later"], &v["servers"][0]["future"][0]), (&Value::from(1), &Value::from(2)));
+    }
+
+    #[test]
+    fn data_of_the_first_version_is_taken_over_once() {
+        // Spelled out here: these are the names on people's disks.
+        const NAMES: [&str; 3] = ["settings.json", "servers.json", "themes.json"];
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        // Nothing there: starts empty.
+        assert!(Store::open_or_take_over(&new, &old).unwrap().servers.is_empty());
+
+        fs::create_dir(&old).unwrap();
+        let write = |i: usize, text: String| fs::write(old.join(NAMES[i]), text).unwrap();
+        write(0, r#"{"font_size": 14.0, "later": 1}"#.into());
+        let server = serde_json::to_string(&sample()).unwrap();
+        write(1, format!(r#"{{"folders": ["A"], "servers": [{server}], "x": 2}}"#));
+        write(2, serde_json::json!({ "themes": [Theme { name: "Mine".into(), ..built_in()[0].clone() }], "y": 3 }).to_string());
+        let before: Vec<_> = NAMES.map(|f| fs::read(old.join(f)).unwrap()).into();
+
+        let mut s = Store::open_or_take_over(&new, &old).unwrap();
+        assert_eq!((s.settings.font_size, s.settings.extra["later"].clone()), (14., 1.into()));
+        assert_eq!((s.folders[0].as_str(), s.custom_themes[0].name.as_str()), ("A", "Mine"));
+        assert_eq!(*s.servers[0].password.as_ref().unwrap().reveal().unwrap(), "correct horse é");
+        assert_eq!((s.extra["x"].clone(), s.extra["y"].clone()), (2.into(), 3.into()));
+        s.servers.clear();
+        s.save().unwrap();
+
+        // From now on only the new file counts, and the old ones were not touched.
+        assert!(Store::open_or_take_over(&new, &old).unwrap().servers.is_empty());
+        let after: Vec<_> = NAMES.map(|f| fs::read(old.join(f)).unwrap()).into();
+        assert_eq!(before, after);
+        assert_eq!(fs::read_dir(&new).unwrap().count(), 1);
     }
 
     #[test]

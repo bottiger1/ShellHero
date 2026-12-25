@@ -124,7 +124,7 @@ impl ThemesForm {
             if store.settings.theme == old {
                 store.settings.theme = name.clone();
             }
-            for s in &mut store.servers {
+            for s in store.servers.iter_mut().chain(&mut store.settings.server_defaults) {
                 if s.theme.as_ref() == Some(&old) {
                     s.theme = Some(name.clone());
                 }
@@ -154,7 +154,7 @@ impl ThemesForm {
                     if store.settings.theme == name {
                         store.settings.theme = sshtabs_core::store::DEFAULT_THEME.into();
                     }
-                    for s in &mut store.servers {
+                    for s in store.servers.iter_mut().chain(&mut store.settings.server_defaults) {
                         s.theme.take_if(|t| *t == name);
                     }
                 });

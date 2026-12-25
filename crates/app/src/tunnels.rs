@@ -51,73 +51,79 @@ pub fn summary(tunnels: &[TunnelStatus]) -> Option<String> {
     })
 }
 
+/// "web  (Local 127.0.0.1:8080 → db:5432)", or only the second part.
+pub fn named(t: &Tunnel) -> String {
+    if t.description.is_empty() { describe(t) } else { format!("{}  ({})", t.description, describe(t)) }
+}
+
+/// One tunnel of an open tab, with its state and buttons.
+pub fn live_row(tab: &Entity<TabView>, t: &TunnelStatus, cx: &App) -> gpui_kit::Div {
+    let saved = Shared::get(cx).store.server(&tab.read(cx).server.id);
+    let theme = cx.theme();
+    let id = t.id;
+    let on = t.state == TunnelState::On;
+    let (color, state) = match &t.state {
+        TunnelState::On => (theme.success, "Active".to_string()),
+        TunnelState::Off => (theme.muted_foreground, "Not active".to_string()),
+        TunnelState::Failed(why) => (theme.danger, format!("Failed: {why}")),
+    };
+    let trouble = t.last_error.clone().filter(|_| on);
+    let is_saved = saved.is_some_and(|s| s.tunnels.contains(&t.tunnel));
+    let (toggle, remove, save, tunnel) = (tab.clone(), tab.clone(), tab.clone(), t.tunnel.clone());
+    line()
+        .px_3()
+        .py_1()
+        .child(div().size_2().flex_none().rounded_full().bg(color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .child(named(&t.tunnel))
+                .child(div().text_color(color).child(state))
+                .children(trouble.map(|e| div().text_color(theme.warning).child(format!("Last connection: {e}")))),
+        )
+        .when(saved.is_some() && !is_saved, |row| {
+            row.child(Button::new(("save-tunnel", id)).small().ghost().label("Save to server").on_click(
+                move |_, _, cx| {
+                    let server = save.read(cx).server.id.clone();
+                    let tunnel = tunnel.clone();
+                    let result = Shared::change(cx, |store| {
+                        if let Some(s) = store.servers.iter_mut().find(|s| s.id == server) {
+                            s.tunnels.push(tunnel);
+                        }
+                    });
+                    if let Err(e) = result {
+                        crate::alert(&e, cx);
+                    }
+                },
+            ))
+        })
+        .child(
+            Button::new(("toggle-tunnel", id))
+                .small()
+                .outline()
+                .label(if on { "Stop" } else { "Start" })
+                .on_click(move |_, _, cx| {
+                    toggle.read(cx).session(if on { Command::StopTunnel(id) } else { Command::StartTunnel(id) });
+                }),
+        )
+        .child(
+            Button::new(("remove-tunnel", id))
+                .small()
+                .ghost()
+                .icon(IconName::Close)
+                .tooltip("Remove from this tab")
+                .on_click(move |_, _, cx| remove.read(cx).session(Command::RemoveTunnel(id))),
+        )
+}
+
+/// The tunnels of one tab, below its terminal.
 pub fn panel(tab: &Entity<TabView>, cx: &App) -> impl IntoElement + use<> {
     let view = tab.read(cx);
     let connected = matches!(view.status, Status::Connected { .. });
-    let saved = Shared::get(cx).store.server(&view.server.id);
     let theme = cx.theme();
-    let rows = view.tunnels.iter().map(|t| {
-        let id = t.id;
-        let on = t.state == TunnelState::On;
-        let (color, state) = match &t.state {
-            TunnelState::On => (theme.success, "On".to_string()),
-            TunnelState::Off => (theme.muted_foreground, "Off".to_string()),
-            TunnelState::Failed(why) => (theme.danger, format!("Failed: {why}")),
-        };
-        let trouble = t.last_error.clone().filter(|_| on);
-        let is_saved = saved.is_some_and(|s| s.tunnels.contains(&t.tunnel));
-        let (toggle, remove, save, tunnel) = (tab.clone(), tab.clone(), tab.clone(), t.tunnel.clone());
-        line()
-            .px_3()
-            .py_1()
-            .child(div().size_2().flex_none().rounded_full().bg(color))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_sm()
-                    .child(if t.tunnel.description.is_empty() {
-                        describe(&t.tunnel)
-                    } else {
-                        format!("{}  ({})", t.tunnel.description, describe(&t.tunnel))
-                    })
-                    .child(div().text_color(color).child(state))
-                    .children(trouble.map(|e| div().text_color(theme.warning).child(format!("Last connection: {e}")))),
-            )
-            .when(saved.is_some() && !is_saved, |row| {
-                row.child(Button::new(("save-tunnel", id)).small().ghost().label("Save to server").on_click(
-                    move |_, _, cx| {
-                        let server = save.read(cx).server.id.clone();
-                        let tunnel = tunnel.clone();
-                        let result = Shared::change(cx, |store| {
-                            if let Some(s) = store.servers.iter_mut().find(|s| s.id == server) {
-                                s.tunnels.push(tunnel);
-                            }
-                        });
-                        if let Err(e) = result {
-                            crate::alert(&e, cx);
-                        }
-                    },
-                ))
-            })
-            .child(
-                Button::new(("toggle-tunnel", id))
-                    .small()
-                    .outline()
-                    .label(if on { "Stop" } else { "Start" })
-                    .on_click(move |_, _, cx| {
-                        toggle.read(cx).session(if on { Command::StopTunnel(id) } else { Command::StartTunnel(id) });
-                    }),
-            )
-            .child(
-                Button::new(("remove-tunnel", id))
-                    .small()
-                    .ghost()
-                    .icon(IconName::Close)
-                    .tooltip("Remove from this tab")
-                    .on_click(move |_, _, cx| remove.read(cx).session(Command::RemoveTunnel(id))),
-            )
-    });
+    let rows: Vec<_> = view.tunnels.iter().map(|t| live_row(tab, t, cx)).collect();
     let add = tab.clone();
     div()
         .flex_none()

@@ -6,7 +6,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
@@ -14,7 +14,11 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 const LIMIT: u64 = 256 * 1024;
 
-struct Log(Mutex<File>);
+/// The file is made at the first problem, so that usually there is none.
+struct Log {
+    path: PathBuf,
+    file: Mutex<Option<File>>,
+}
 
 impl Log {
     fn line(&self, text: &str) {
@@ -24,8 +28,13 @@ impl Log {
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
             t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
         );
-        let mut file = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = writeln!(file, "{time}  {text}");
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if file.is_none() {
+            *file = OpenOptions::new().create(true).append(true).open(&self.path).ok();
+        }
+        if let Some(file) = file.as_mut() {
+            let _ = writeln!(file, "{time}  {text}");
+        }
     }
 }
 
@@ -43,14 +52,13 @@ impl log::Log for Log {
     fn flush(&self) {}
 }
 
-/// Starts writing to `error.log` in this folder. Without a log the app works the same.
+/// Problems go to `SshTabs.log` in this folder. Without a log the app works the same.
 pub fn start(dir: &Path) {
-    let path = dir.join("error.log");
+    let path = dir.join("SshTabs.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() > LIMIT) {
-        let _ = fs::rename(&path, dir.join("error.old.log"));
+        let _ = fs::rename(&path, dir.join("SshTabs.old.log"));
     }
-    let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) else { return };
-    let log: &'static Log = Box::leak(Box::new(Log(Mutex::new(file))));
+    let log: &'static Log = Box::leak(Box::new(Log { path, file: Mutex::new(None) }));
     if log::set_logger(log).is_ok() {
         log::set_max_level(log::LevelFilter::Error);
     }
@@ -68,9 +76,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sshtabs-log-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         super::start(&dir);
+        assert!(!dir.join("SshTabs.log").exists());
         let _ = std::thread::spawn(|| panic!("hunter2")).join();
         let _ = std::panic::take_hook();
-        let text = std::fs::read_to_string(dir.join("error.log")).unwrap();
+        let text = std::fs::read_to_string(dir.join("SshTabs.log")).unwrap();
         assert!(text.contains("errors.rs") && !text.contains("hunter2"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }

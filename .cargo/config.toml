@@ -2,5 +2,8 @@
 GHOSTTY_DIR = { value = "third_party/ghostty-vt/ghostty-vt-1.1.0-x86_64-windows-gnu", relative = true }
 
 # Runs on PCs without the Visual C++ runtime installed.
+# Ghostty is built into the program. Microsoft's linker cannot read its library (LNK1143), but
+# the one that comes with Rust can.
 [target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
 rustflags = ["-C", "target-feature=+crt-static"]

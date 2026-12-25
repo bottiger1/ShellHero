@@ -554,6 +554,53 @@ net_test!(changed_host_key_blocks_before_any_password, {
     assert!(server.seen().is_empty());
 });
 
+#[test]
+fn automatic_login_can_be_turned_off_without_losing_anything() {
+    let server = Server {
+        username: "me".into(),
+        password: Some(Secret::new(PASSWORD).unwrap()),
+        key: KeyChoice::Path("key".into()),
+        key_passphrase: Some(Secret::new("x").unwrap()),
+        ..Default::default()
+    };
+    let settings = Settings { default_key: Some("default".into()), ..Default::default() };
+    let o = Options::new(&server, &settings);
+    assert!(o.user == "me" && o.password.is_some() && o.key.is_some() && o.passphrase.is_some());
+    let o = Options::new(&Server { fill_login: false, ..server.clone() }, &settings);
+    assert!(o.user.is_empty() && o.password.is_none() && o.key.is_some());
+    let o = Options::new(&Server { use_key: false, ..server.clone() }, &settings);
+    assert!(o.user == "me" && o.password.is_some() && o.key.is_none() && o.passphrase.is_none());
+    let o = Options::new(&Server { use_key: false, key: KeyChoice::Default, ..server }, &settings);
+    assert!(o.key.is_none());
+}
+
+net_test!(rejected_methods_are_not_used, {
+    let server = TestServer::start(Setup::default()).await;
+    let first = Tab::open(&server, |_| {}).connected().await.kex;
+    let reject = |names: Vec<String>| Tab::open(&server, |o| o.rejected = names);
+    let second = reject(vec![first.clone()]).connected().await.kex;
+    assert_ne!(first, second);
+
+    // Every kind can be rejected by the name it has in the list.
+    for (what, names) in methods() {
+        assert!(names.len() > 1, "{what}");
+        let all_but_last = names[..names.len() - 1].to_vec();
+        let preferred = kex::preferred(PqMode::Prefer, &[], &all_but_last).unwrap();
+        let left = kex::names(&preferred).into_iter().find(|(w, _)| *w == what).unwrap().1;
+        assert_eq!(left, names[names.len() - 1..], "{what}");
+        let end = reject(names).closed().await;
+        assert!(end.message.contains(what) && end.message.contains("Settings"), "{}", end.message);
+    }
+});
+
+net_test!(a_server_with_only_rejected_methods_says_so, {
+    let only = russh::kex::CURVE25519;
+    let server = TestServer::start(Setup { kex: Some(vec![only]), ..Default::default() }).await;
+    let end = Tab::open(&server, |o| o.rejected = vec![only.as_ref().into()]).closed().await;
+    assert!(end.message.contains("reject") && end.message.contains(only.as_ref()), "{}", end.message);
+    assert!(server.seen().is_empty());
+});
+
 net_test!(post_quantum_settings, {
     use russh::kex as k;
     let classical = vec![k::CURVE25519, k::DH_G14_SHA256];

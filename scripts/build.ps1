@@ -4,15 +4,7 @@ $root = Split-Path $PSScriptRoot -Parent
 Push-Location $root
 try {
     & "$PSScriptRoot\fetch-ghostty.ps1"
-    cargo build --release --locked -p sshtabs --bin sshtabs
-    if ($LASTEXITCODE) { throw 'The build failed.' }
-
-    $dist = Join-Path $root 'dist\SshTabs'
-    New-Item -ItemType Directory $dist -Force | Out-Null
-    Copy-Item 'target\release\sshtabs.exe' (Join-Path $dist 'SshTabs.exe') -Force
-    Copy-Item 'target\release\ghostty-vt.dll' $dist -Force
-
-    # Third-party licences: every library in the program, with the licence files it came with.
+    # Shown by the About window: every library in the program, with the licence files it came with.
     $target = 'x86_64-pc-windows-msvc'
     $used = cargo tree --locked -p sshtabs -e normal --target $target --prefix none -f '{p}' |
         ForEach-Object { ($_ -split ' ')[0..1] -join ' ' } | Sort-Object -Unique
@@ -39,6 +31,19 @@ try {
         [void]$out.AppendLine("`r`n$('=' * 78)`r`n$($e.Value -join ', ')`r`n$('=' * 78)`r`n")
         [void]$out.AppendLine($e.Key)
     }
-    [IO.File]::WriteAllText((Join-Path $dist 'THIRD-PARTY-LICENSES.txt'), $out.ToString())
-    Write-Host "Ready: $dist"
+    $file = Join-Path $root 'crates\app\assets\licenses.txt'
+    $new = $out.ToString().Replace("`r`n", "`n")
+    # Only when it changed, or everything is built again.
+    if (-not (Test-Path $file) -or [IO.File]::ReadAllText($file) -cne $new) { [IO.File]::WriteAllText($file, $new) }
+
+    cargo build --release --locked -p sshtabs --bin sshtabs
+    if ($LASTEXITCODE) { throw 'The build failed.' }
+
+    # Only the program is replaced. SshTabs.json beside it holds the saved servers.
+    $dist = Join-Path $root 'dist\SshTabs'
+    New-Item -ItemType Directory $dist -Force | Out-Null
+    Copy-Item 'target\release\sshtabs.exe' (Join-Path $dist 'SshTabs.exe') -Force
+    # Earlier versions needed these.
+    'ghostty-vt.dll', 'THIRD-PARTY-LICENSES.txt' | ForEach-Object { Remove-Item (Join-Path $dist $_) -ErrorAction SilentlyContinue }
+    Write-Host "Ready: $dist\SshTabs.exe"
 } finally { Pop-Location }

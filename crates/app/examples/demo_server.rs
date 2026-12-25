@@ -3,8 +3,9 @@
 //!
 //!   cargo run --release --example demo_server -- <empty folder>
 //!
-//! It fills the folder with saved servers that point to it. Start the app with APPDATA and
-//! USERPROFILE set to that folder, so that it cannot touch real settings or known_hosts.
+//! It fills the folder with saved servers that point to it. Copy SshTabs.exe there and start it
+//! with APPDATA and USERPROFILE set to that folder, so that it cannot touch real settings or
+//! known_hosts.
 
 use std::{borrow::Cow, collections::HashMap, io::{Read, Write}, path::PathBuf, sync::Arc, time::Duration};
 
@@ -184,7 +185,7 @@ async fn main() {
         description: about.into(),
         ..Default::default()
     };
-    let mut store = Store::open(&folder.join("SshTabs")).expect("open the folder");
+    let mut store = Store::open(&folder).expect("open the folder");
     store.settings.import_offered = true;
     store.servers = vec![
         // The second tunnel wants a port that is in use, so it fails.

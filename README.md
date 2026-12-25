@@ -3,8 +3,10 @@
 A simple tabbed SSH client for Windows, made to replace putty-nd. The terminal is Ghostty's.
 
 - Saved servers in folders, with automatic login by password or OpenSSH key
-- Local, remote and SOCKS tunnels, started and stopped per tab
+- Local, remote and SOCKS tunnels, started and stopped per tab, with one page that lists them all
 - Post-quantum encryption when the server has it: prefer, require or off, per server
+- Encryption methods can be rejected by name
+- Defaults for new servers
 - Makes keys and converts PuTTY's .ppk files
 - Imports servers from putty-nd without changing it
 - Colour themes, frame rate limits, drawing with the graphics card or the CPU
@@ -15,20 +17,26 @@ Needs Rust (the version in `rust-toolchain.toml` is fetched by rustup) and the V
 
     powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-The result is in `dist\SshTabs`. Keep the .exe and the .dll together.
+The result is one file, `dist\SshTabs\SshTabs.exe`. It can be copied anywhere you may write.
+Building again replaces only that file, not the saved servers beside it.
 
 ## Where things are kept
 
 | What | Where |
 |---|---|
-| Servers, settings, themes, error log | `%APPDATA%\SshTabs` |
+| Servers, settings, themes | `SshTabs.json` beside the program, with the previous copy in `SshTabs.json.bak` |
+| Errors, if there were any | `SshTabs.log` beside the program |
 | Trusted server keys | `%USERPROFILE%\.ssh\known_hosts`, shared with OpenSSH |
 | New and converted keys | `%USERPROFILE%\.ssh` |
 
-Passwords are encrypted by Windows for your account, so they cannot be read on another PC.
+Passwords are encrypted by Windows for your account, so they cannot be read on another PC. Copy
+`SshTabs.json` along with the program to take the servers with you, and type the passwords again there.
+
+The first version kept its files in `%APPDATA%\SshTabs`. They are taken over at the first start and left
+where they are.
 
 ## Try it without a server
 
     cargo run --release --example demo_server -- C:\some\empty\folder
 
-Then start the app with `APPDATA` and `USERPROFILE` set to that folder.
+Then copy `SshTabs.exe` into that folder and start it with `APPDATA` and `USERPROFILE` set to the folder.

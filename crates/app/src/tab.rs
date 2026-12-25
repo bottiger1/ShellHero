@@ -3,7 +3,7 @@
 use std::{ops::Range, time::Instant};
 
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
+    App, Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, Render, ScrollDelta, ScrollEvent, SharedString, Subscription, Task, UTF16Selection, Window,
     component::{
@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     platform,
-    shared::{Shared, theme_for},
+    shared::{self, Shared, theme_for},
     terminal_view::{Painter, hsla},
 };
 
@@ -34,7 +34,7 @@ actions!(terminal, [Copy, Paste, Find, FindNext, FindPrevious, FindClose]);
 
 /// Space around the text, so it does not touch the window's edge.
 const PADDING: Pixels = px(4.);
-const SCROLLBAR: Pixels = px(10.);
+const SCROLLBAR: Pixels = px(18.);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
@@ -278,7 +278,7 @@ impl TabView {
                 self.asked = false;
                 cx.notify();
             }
-            FromTab::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            FromTab::Copy(text) => shared::copy(text, cx),
             FromTab::Found(found) => {
                 if let Some(find) = &mut self.find {
                     find.found = found;
@@ -289,7 +289,8 @@ impl TabView {
                 Event::Ask(question) => self.ask(question, window, cx),
                 Event::Connected(c) => {
                     self.status = Status::Connected { kex: c.kex, post_quantum: c.post_quantum };
-                    let saved = Shared::get(cx).store.server(&self.server.id).is_some();
+                    // With automatic login off, a saved password would never be used.
+                    let saved = Shared::get(cx).store.server(&self.server.id).is_some_and(|s| s.fill_login);
                     self.save_offer = c.typed_password.filter(|_| saved).map(|p| (c.user, p));
                     let had_keyboard = self.has_keyboard(window, cx);
                     if self.asking.take().is_some() && had_keyboard {
@@ -443,7 +444,7 @@ impl TabView {
         if let (Some(frame), Some(painter)) = (&self.frame, &mut self.painter) {
             painter.paint(frame, self.area, focused, self.composing.as_deref(), window, cx);
             if let Some((_, thumb)) = scrollbar(frame, outer) {
-                window.paint_quad(gpui_kit::fill(thumb, hsla(frame.fg).opacity(0.35)).corner_radii(px(3.)));
+                window.paint_quad(gpui_kit::fill(thumb, hsla(frame.fg).opacity(0.35)).corner_radii(px(5.)));
             }
         }
         self.pacer.drew(Instant::now());
@@ -847,12 +848,27 @@ impl Render for TabView {
             .frame
             .as_ref()
             .map_or_else(|| theme_for(cx, &self.server).background, |f| f.bg);
+        // Only for the mouse pointer and the highlight. The clicks are handled by the terminal.
+        let bar = self.frame.as_ref().filter(|f| f.position.total > f.position.shown).map(|f| {
+            let ink = hsla(f.fg);
+            div()
+                .id("scrollbar")
+                .absolute()
+                .top_0()
+                .right_0()
+                .h_full()
+                .w(SCROLLBAR)
+                .cursor_pointer()
+                .hover(move |s| s.bg(ink.opacity(0.12)))
+        });
         let terminal = div()
             .id("terminal")
             .key_context("Terminal")
             .track_focus(&self.focus)
+            .relative()
             .size_full()
-            .cursor_text()
+            // A drag may leave the bar without ending.
+            .map(|d| if self.dragging_bar { d.cursor_pointer() } else { d.cursor_text() })
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::find))
@@ -882,6 +898,7 @@ impl Render for TabView {
                 )
                 .size_full(),
             )
+            .children(bar)
             .context_menu(move |m, window, cx| {
                 let this = menu.read(cx);
                 if this.program_has_mouse(window) {

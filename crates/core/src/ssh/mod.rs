@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::store::{KeyChoice, PqMode, Proxy, Secret, Server, Settings, Tunnel};
 use known_hosts::{KnownHosts, Verdict};
+pub use kex::{is_post_quantum, methods};
 pub use tunnel::{TunnelState, TunnelStatus};
 
 /// Messages that only say it ended. A better reason replaces them when there is one.
@@ -51,6 +52,8 @@ pub struct Options {
     pub passphrase: Option<Secret>,
     pub proxy: Option<Proxy>,
     pub post_quantum: PqMode,
+    /// Names of methods never to use.
+    pub rejected: Vec<String>,
     pub keepalive: Option<Duration>,
     pub tunnels: Vec<Tunnel>,
     pub known_hosts: KnownHosts,
@@ -62,7 +65,13 @@ pub struct Options {
 
 impl Options {
     pub fn new(server: &Server, settings: &Settings) -> Self {
+        let (user, password) = if server.fill_login {
+            (server.username.trim().into(), server.password.clone())
+        } else {
+            Default::default()
+        };
         let (key, passphrase) = match &server.key {
+            _ if !server.use_key => (None, None),
             KeyChoice::Default => {
                 (settings.default_key.clone(), settings.default_key_passphrase.clone())
             }
@@ -72,12 +81,13 @@ impl Options {
         Self {
             host: server.host.trim().into(),
             port: server.port,
-            user: server.username.trim().into(),
-            password: server.password.clone(),
+            user,
+            password,
             key,
             passphrase,
             proxy: server.proxy.clone(),
             post_quantum: server.post_quantum.unwrap_or(settings.post_quantum),
+            rejected: settings.rejected_methods.clone(),
             keepalive: (settings.keepalive_seconds > 0)
                 .then(|| Duration::from_secs(settings.keepalive_seconds.into())),
             tunnels: server.tunnels.clone(),
@@ -149,19 +159,26 @@ impl End {
     }
 }
 
+fn what(kind: &AlgorithmKind) -> &'static str {
+    match kind {
+        AlgorithmKind::Kex => "key exchange",
+        AlgorithmKind::Key => "server key",
+        AlgorithmKind::Cipher => "encryption",
+        AlgorithmKind::Compression => "compression",
+        AlgorithmKind::Mac => "integrity check",
+    }
+}
+
 impl From<russh::Error> for End {
     fn from(e: russh::Error) -> Self {
         use russh::Error as E;
         End::error(match e {
             E::NoCommonAlgo { kind, theirs, .. } => {
-                let what = match kind {
-                    AlgorithmKind::Kex => "key exchange",
-                    AlgorithmKind::Key => "server key",
-                    AlgorithmKind::Cipher => "encryption",
-                    AlgorithmKind::Compression => "compression",
-                    AlgorithmKind::Mac => "integrity check",
-                };
-                format!("This app and the server have no {what} method in common. The server offers: {}.", clean(&theirs.join(", ")))
+                format!(
+                    "This app and the server have no {} method in common. The server offers: {}.",
+                    what(&kind),
+                    clean(&theirs.join(", "))
+                )
             }
             E::KeepaliveTimeout => "The server stopped responding.".into(),
             E::IO(e) => lost(&e),
@@ -506,6 +523,11 @@ async fn session(
     // Dropped with this function, which ends everything belonging to the connection.
     let mut background = JoinSet::new();
 
+    let known = options.known_hosts.algorithms(&options.host, options.port).unwrap_or_default();
+    let preferred = kex::preferred(options.post_quantum, &known, &options.rejected).map_err(|what| {
+        End::error(format!("Settings reject every {what} method that could be used for this server. Allow one to connect."))
+    })?;
+
     let mut user = options.user.clone();
     if user.is_empty() {
         let prompts = vec![Prompt { text: "Username".into(), echo: true }];
@@ -535,9 +557,8 @@ async fn session(
         drop(still_alive);
     });
 
-    let known = options.known_hosts.algorithms(&options.host, options.port).unwrap_or_default();
     let mut config = client::Config::default();
-    config.preferred = kex::preferred(options.post_quantum, &known);
+    config.preferred = preferred;
     config.inactivity_timeout = None;
     config.keepalive_interval = options.keepalive;
     config.keepalive_max = 3;
@@ -568,6 +589,14 @@ async fn session(
                 return end;
             }
             match e {
+                russh::Error::NoCommonAlgo { kind, theirs, .. } if theirs.iter().any(|t| options.rejected.contains(t)) => {
+                    let names: Vec<_> = theirs.iter().filter(|t| options.rejected.contains(t)).cloned().collect();
+                    End::error(format!(
+                        "The only {} methods in common with this server are rejected in Settings: {}. Nothing was sent.",
+                        what(&kind),
+                        names.join(", ")
+                    ))
+                }
                 russh::Error::NoCommonAlgo { kind: AlgorithmKind::Kex, .. } if options.post_quantum == PqMode::Require => End {
                     kind: EndKind::NoPostQuantum,
                     message: "This server has no post-quantum encryption, and your settings require it. Nothing was sent.".into(),

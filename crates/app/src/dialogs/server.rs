@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 use sshtabs_core::{
     keys::is_ppk,
-    store::{KeyChoice, PqMode, Proxy, Server, Tunnel, clean_folder, parse_address},
+    store::{KeyChoice, PqMode, Proxy, Server, Tunnel, clean_folder, read_address},
 };
 
 use super::{SecretField, buttons, cancel, choices, column, dropdown, heading, hint, line, problem, row, text, value};
@@ -22,6 +22,8 @@ use crate::{shared::Shared, tunnels};
 
 struct ServerForm {
     server: Server,
+    /// This is what new servers start with, not a server.
+    defaults: bool,
     name: Entity<InputState>,
     folder: Entity<InputState>,
     host: Entity<InputState>,
@@ -40,10 +42,23 @@ struct ServerForm {
 }
 
 pub fn edit(server: Server, new: bool, window: &mut Window, cx: &mut App) {
+    open(server, if new { "New server" } else { "Edit server" }, false, window, cx);
+}
+
+/// Edits what new servers start with.
+pub fn edit_defaults(window: &mut Window, cx: &mut App) {
+    let server = Shared::settings(cx).new_server();
+    open(server, "Defaults for new servers", true, window, cx);
+}
+
+fn open(mut server: Server, title: &'static str, defaults: bool, window: &mut Window, cx: &mut App) {
+    // Older versions had a third choice for not using a key.
+    if server.key == KeyChoice::None {
+        (server.key, server.use_key) = (KeyChoice::Default, false);
+    }
     let (key, path) = match &server.key {
-        KeyChoice::Default => (0, String::new()),
         KeyChoice::Path(p) => (1, p.display().to_string()),
-        KeyChoice::None => (2, String::new()),
+        _ => (0, String::new()),
     };
     let proxy = server.proxy.clone().unwrap_or(Proxy { port: 1080, ..Default::default() });
     let form = ServerForm {
@@ -62,11 +77,12 @@ pub fn edit(server: Server, new: bool, window: &mut Window, cx: &mut App) {
         proxy_user: text(&proxy.username, "Optional", window, cx),
         proxy_password: SecretField::new(proxy.password, window, cx),
         server,
+        defaults,
         error: None,
     };
-    let focus = if form.server.host.is_empty() { form.host.clone() } else { form.name.clone() };
+    let focus = if defaults { form.username.clone() } else if form.server.host.is_empty() { form.host.clone() } else { form.name.clone() };
     let form = cx.new(|_| form);
-    super::show(if new { "New server" } else { "Edit server" }, 600., form, ServerForm::save, window, cx);
+    super::show(title, 680., form, ServerForm::save, window, cx);
     window.defer(cx, move |window, cx| focus.update(cx, |input, cx| input.focus(window, cx)));
 }
 
@@ -92,23 +108,26 @@ pub fn key_file(text: &str) -> Result<PathBuf, String> {
 impl ServerForm {
     fn read(&self, cx: &App) -> Result<Server, String> {
         let mut s = self.server.clone();
-        let host = value(&self.host, cx);
-        // Checks the host the same way as quick connect, without its user and port parts.
-        let bracketed = if host.contains(':') { format!("[{host}]") } else { host.clone() };
-        if host.contains(['@', '/', '[']) {
-            return Err("Put only the server's name or address in Host.".into());
+        if !self.defaults {
+            let host = value(&self.host, cx);
+            // Checks the host the same way as quick connect, without its user and port parts.
+            let bracketed = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+            if host.contains(['@', '/', '[']) {
+                return Err("Put only the server's name or address in Host.".into());
+            }
+            read_address(&bracketed)?;
+            s.host = host;
         }
-        parse_address(&bracketed)?;
-        s.host = host;
         s.port = port(&value(&self.port, cx), "The port")?;
         s.name = value(&self.name, cx);
         s.folder = clean_folder(&value(&self.folder, cx));
         s.username = value(&self.username, cx);
         s.password = self.password.read(cx)?;
         s.key = match self.key {
-            0 => KeyChoice::Default,
-            1 => KeyChoice::Path(key_file(&value(&self.key_path, cx))?),
-            _ => KeyChoice::None,
+            1 if s.use_key => KeyChoice::Path(key_file(&value(&self.key_path, cx))?),
+            // Not used now, so it need not be there yet.
+            1 if !value(&self.key_path, cx).is_empty() => KeyChoice::Path(value(&self.key_path, cx).into()),
+            _ => KeyChoice::Default,
         };
         s.key_passphrase = self.passphrase.read(cx)?;
         s.proxy = if self.proxy {
@@ -129,7 +148,16 @@ impl ServerForm {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let saved = self.read(cx).and_then(|server| Shared::change(cx, |store| store.put_server(server)));
+        let defaults = self.defaults;
+        let saved = self.read(cx).and_then(|server| {
+            Shared::change(cx, |store| {
+                if defaults {
+                    store.settings.server_defaults = Some(server);
+                } else {
+                    store.put_server(server);
+                }
+            })
+        });
         match saved {
             Ok(()) => window.close_dialog(cx),
             Err(e) => self.error = Some(e),
@@ -190,16 +218,32 @@ impl Render for ServerForm {
             }
         };
 
-        let mut form = column()
-            .pr_2()
-            .child(row(
+        let tick = |id: &'static str, label: &'static str, on: bool, f: fn(&mut Server) -> &mut bool| {
+            let this = this.clone();
+            Checkbox::new(id).label(label).checked(on).on_click(move |on: &bool, _, cx| {
+                let on = *on;
+                this.update(cx, |this, cx| {
+                    *f(&mut this.server) = on;
+                    cx.notify();
+                });
+            })
+        };
+        let port = div().w(px(80.)).child(small(&self.port));
+        let top = column().pr_2();
+        let mut form = if self.defaults {
+            top.child(hint("Every new server starts with these. Servers you already saved do not change.", cx))
+                .child(row("Port", port))
+        } else {
+            top.child(row(
                 "Host",
                 line()
                     .child(div().flex_1().child(small(&self.host)))
                     .child(div().text_sm().child("Port"))
-                    .child(div().w(px(80.)).child(small(&self.port))),
+                    .child(port),
             ))
             .child(row("Name", small(&self.name)))
+        };
+        form = form
             .child(row("Folder", {
                 let (input, all) = (self.folder.clone(), folders.clone());
                 line().child(div().flex_1().child(small(&self.folder))).when(!folders.is_empty(), |line| {
@@ -212,8 +256,20 @@ impl Render for ServerForm {
             .child(row("Username", small(&self.username)))
             .child(row("Password", self.password.draw("forget-password", |f: &mut Self| &mut f.password, cx)))
             .child(row(
+                "",
+                tick(
+                    "fill-login",
+                    "Fill in the username and password automatically",
+                    self.server.fill_login,
+                    |s| &mut s.fill_login,
+                ),
+            ))
+            .when(!self.server.fill_login, |form| {
+                form.child(row("", hint("They stay saved here, but you type them each time you connect.", cx)))
+            })
+            .child(row(
                 "Private key",
-                choices("key", &["Use default", "This key", "None"], self.key, pick(|f, i| f.key = i)),
+                choices("key", &["Use default", "This key"], self.key, pick(|f, i| f.key = i)),
             ));
         form = match self.key {
             0 => form.child(row("", hint(default_key, cx))),
@@ -223,6 +279,14 @@ impl Render for ServerForm {
             )),
             _ => form,
         };
+        form = form
+            .child(row(
+                "",
+                tick("use-key", "Use the private key automatically", self.server.use_key, |s| &mut s.use_key),
+            ))
+            .when(!self.server.use_key, |form| {
+                form.child(row("", hint("It stays chosen here, but is not used to log in.", cx)))
+            });
 
         let mut list = column().gap_1();
         for (i, tunnel) in self.server.tunnels.iter().enumerate() {
@@ -248,12 +312,14 @@ impl Render for ServerForm {
         }
         form = form
             .child(heading("Connection"))
-            .child(row(
-                "Tunnels",
-                list.child(line().child(Button::new("new-tunnel").small().outline().label("Add tunnel").on_click(
-                    cx.listener(|this, _, window, cx| this.edit_tunnel(None, window, cx)),
-                ))),
-            ))
+            .when(!self.defaults, |form| {
+                form.child(row(
+                    "Tunnels",
+                    list.child(line().child(Button::new("new-tunnel").small().outline().label("Add tunnel").on_click(
+                        cx.listener(|this, _, window, cx| this.edit_tunnel(None, window, cx)),
+                    ))),
+                ))
+            })
             .child(row(
                 "Post-quantum",
                 choices(
@@ -309,7 +375,21 @@ impl Render for ServerForm {
         );
         let footer = column()
             .children(self.error.clone().map(|e| problem(e, cx)))
-            .child(buttons().child(cancel()).child(save));
+            .child(
+                buttons()
+                    .when(self.defaults, |line| {
+                        line.child(Button::new("reset").label("Reset").on_click(cx.listener(|this, _, window, cx| {
+                            match Shared::change(cx, |store| store.settings.server_defaults = None) {
+                                Ok(()) => window.close_dialog(cx),
+                                Err(e) => this.error = Some(e),
+                            }
+                            cx.notify();
+                        })))
+                        .child(div().flex_1())
+                    })
+                    .child(cancel())
+                    .child(save),
+            );
         super::sheet(form, footer, window)
     }
 }

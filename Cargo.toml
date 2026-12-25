@@ -10,7 +10,7 @@ publish = false
 
 [workspace.dependencies]
 sshtabs-core = { path = "crates/core" }
-libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", features = ["link-dynamic"] }
+libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87" }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 anyhow = "1"
 base64 = "0.22"

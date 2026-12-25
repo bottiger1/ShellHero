@@ -1,7 +1,9 @@
 //! Windows inside the window, and the pieces they share.
 
+pub mod about;
 pub mod import;
 pub mod keys;
+pub mod methods;
 pub mod server;
 pub mod settings;
 pub mod themes;
@@ -32,7 +34,7 @@ pub fn show<V: Render>(
     cx: &mut App,
 ) {
     let (title, enter) = (title.into(), Rc::new(enter));
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, window, _| {
         let (form, enter) = (view.clone(), enter.clone());
         dialog
             .title(title.clone())
@@ -41,7 +43,7 @@ pub fn show<V: Render>(
                 form.update(cx, |form, cx| enter(form, window, cx));
                 false
             })
-            .w(px(width))
+            .w(px(width).min(window.viewport_size().width - px(32.)))
             .margin_top(px(40.))
             // A stray click outside must not throw away what was typed.
             .overlay_closable(false)

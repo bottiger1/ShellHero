@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::fs::{File, TryLockError};
+use std::{
+    fs::{File, TryLockError},
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+};
 
 use gpui_kit::{App, Focusable as _, Bounds, WindowBounds, WindowOptions, component::Theme, prelude::*, px, size};
 use sshtabs::{dialogs, errors, platform::{ask, tell}, shared::Shared, workspace::{self, Workspace}};
@@ -9,8 +12,9 @@ use sshtabs_core::store::{Drawing, Store, StoreError};
 /// Opens the saved data, offering the previous copy when a file is damaged.
 fn open_store() -> Option<Store> {
     let dir = Store::default_dir();
+    let old = Store::old_dir().unwrap_or_else(|| dir.clone());
     loop {
-        match Store::open(&dir) {
+        match Store::open_or_take_over(&dir, &old) {
             Ok(store) => return Some(store),
             Err(e @ StoreError::Damaged { backup: Some(_), .. }) => {
                 let question = format!(
@@ -35,16 +39,18 @@ fn open_store() -> Option<Store> {
 
 /// Two copies of the app would overwrite each other's saved servers.
 fn only_copy() -> Option<File> {
-    let dir = Store::default_dir();
-    let lock = std::fs::create_dir_all(&dir).and_then(|()| File::create(dir.join("lock")));
-    match lock.map(|file| (file.try_lock(), file)) {
+    // Not beside the program, to keep that folder tidy. The name stands for the folder.
+    let mut name = DefaultHasher::new();
+    Store::default_dir().to_string_lossy().to_lowercase().hash(&mut name);
+    let path = std::env::temp_dir().join(format!("SshTabs-{:016x}.lock", name.finish()));
+    match File::create(&path).map(|file| (file.try_lock(), file)) {
         Ok((Ok(()), file)) => Some(file),
         Ok((Err(TryLockError::WouldBlock), _)) => {
             tell("SshTabs is already open.");
             None
         }
         Ok((Err(TryLockError::Error(e)), _)) | Err(e) => {
-            tell(&format!("SshTabs cannot use its folder {}: {e}", dir.display()));
+            tell(&format!("SshTabs cannot start, because it cannot use {}: {e}", path.display()));
             None
         }
     }
@@ -53,7 +59,13 @@ fn only_copy() -> Option<File> {
 fn main() {
     let Some(_lock) = only_copy() else { return };
     errors::start(&Store::default_dir());
-    let Some(store) = open_store() else { return };
+    let Some(mut store) = open_store() else { return };
+    // Finds out now, rather than after something was typed.
+    if let Err(e) = store.save() {
+        tell(&format!(
+            "SshTabs keeps its settings in a file beside the program, but it cannot write there: {e}\n\nMove SshTabs.exe to a folder of your own. Until then nothing you change is kept."
+        ));
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(runtime) => runtime,
         Err(e) => return tell(&format!("SshTabs cannot start: {e}")),

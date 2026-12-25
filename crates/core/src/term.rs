@@ -92,7 +92,7 @@ pub struct Frame {
 }
 
 /// Far more than 10,000 ordinary lines need.
-const MAX_HISTORY_BYTES: usize = 256 << 20;
+pub const MAX_HISTORY_BYTES: usize = 256 << 20;
 /// Longest text drawn in one cell. Real characters, joined emoji included, are shorter.
 const MAX_CELL_BYTES: usize = 64;
 
@@ -139,6 +139,28 @@ impl OnDeviceAttributes for Replies {
     }
 }
 
+/// History is trimmed in blocks of a few hundred lines, so keep some spare: the user never
+/// gets fewer lines than they asked for.
+const SPARE_LINES: usize = 1000;
+
+/// About how much memory a full history takes. Ghostty keeps lines in blocks of one size, and
+/// how much of a block a line takes depends on the width, not on the text. Measured.
+pub fn history_bytes(cols: u16, lines: usize) -> usize {
+    let lines = if lines == 0 { 0 } else { lines.saturating_add(SPARE_LINES) };
+    lines.saturating_mul(line_bytes(cols)).saturating_add(BLOCK).min(MAX_HISTORY_BYTES)
+}
+
+/// About how many lines fit in the most memory a history may use.
+pub fn most_history_lines(cols: u16) -> usize {
+    (MAX_HISTORY_BYTES - BLOCK) / line_bytes(cols) - SPARE_LINES
+}
+
+const BLOCK: usize = 397_312;
+
+fn line_bytes(cols: u16) -> usize {
+    usize::from(cols) * 86 / 10 + 8
+}
+
 pub struct Term {
     terminal: Terminal<'static>,
     render: RenderState<'static>,
@@ -160,9 +182,7 @@ pub struct Term {
 impl Term {
     pub fn new(cols: u16, rows: u16, scrollback_lines: usize) -> Result<Self> {
         let mut terminal = Terminal::new(cols, rows)?;
-        // History is trimmed in blocks of a few hundred lines, so keep some spare: the user
-        // never gets fewer lines than they asked for.
-        let spare = if scrollback_lines == 0 { 0 } else { 1000 };
+        let spare = if scrollback_lines == 0 { 0 } else { SPARE_LINES };
         terminal.set_scrollback_max_lines(scrollback_lines.saturating_add(spare))?;
         // Ghostty also limits history by memory, by default to a few hundred lines. Allow
         // enough for the lines asked for, but never let a hostile server use it all.
@@ -548,6 +568,25 @@ mod tests {
         eprintln!("hostile history: {used:?}");
         let f = t.frame().unwrap();
         assert!(f.rows.iter().flat_map(|r| r.iter()).all(|r| !r.cluster || r.text.len() <= MAX_CELL_BYTES));
+    }
+
+    #[test]
+    fn history_estimate_matches_real_use() {
+        for (cols, lines) in [(40, 10_000), (80, 1000), (80, 100_000), (120, 10_000), (200, 10_000), (300, 100_000)] {
+            let mut t = Term::new(cols, 50, lines).unwrap();
+            let chunk = "\x1b[1;32mgreen and \x1b[0;34mblue\x1b[0m\r\n".repeat(1000);
+            for _ in 0..lines / 1000 + 4 {
+                t.write(chunk.as_bytes());
+            }
+            let real = t.terminal.memory_usage().unwrap().primary.resident_bytes as f64;
+            let guess = history_bytes(cols, lines) as f64;
+            // Trimming goes by whole blocks, so a short history varies by one or two of them.
+            assert!((guess - real).abs() < (real * 0.1).max(800_000.), "{cols} columns, {lines} lines: {guess} but really {real}");
+        }
+        assert_eq!(history_bytes(300, 1_000_000), MAX_HISTORY_BYTES);
+        assert!(history_bytes(300, 0) < 1 << 20);
+        let most = most_history_lines(300);
+        assert!(history_bytes(300, most) < MAX_HISTORY_BYTES && history_bytes(300, most + 10) == MAX_HISTORY_BYTES);
     }
 
     #[test]
