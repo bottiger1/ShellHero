@@ -5,11 +5,26 @@ use std::sync::Arc;
 use anyhow::Result;
 use libghostty_vt::{
     Terminal,
-    effect::OnPtyWrite,
+    color::PaletteIndex,
+    effect::{
+        ConformanceLevel, DeviceAttributeFeature, DeviceAttributes, DeviceType,
+        OnDeviceAttributes, OnPtyWrite, OnSize, OnXtversion, PrimaryDeviceAttributes,
+        SecondaryDeviceAttributes, TertiaryDeviceAttributes,
+    },
+    mode::Mode,
     render::{CellIterator, Dirty, RenderState, RowIterator},
-    style::Underline,
-    terminal::ScrollViewport,
+    report::SizeReportSize,
+    style::{StyleColor, Underline},
+    terminal::{CursorStyle, ScrollViewport},
 };
+
+use crate::store::Theme;
+
+mod find;
+mod input;
+
+pub use find::Found;
+pub use input::{Button, KeyPress, Mods, Mouse, MouseAction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -40,10 +55,26 @@ pub struct Run {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Block,
+    Bar,
+    Underline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cursor {
     pub col: u16,
     pub row: u16,
     pub color: Rgb,
+    pub shape: Shape,
+}
+
+/// Where the view is in the history, in rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Position {
+    pub top: usize,
+    pub shown: usize,
+    pub total: usize,
 }
 
 /// Everything needed to draw the terminal once. Cheap to clone.
@@ -54,6 +85,10 @@ pub struct Frame {
     pub cursor: Option<Cursor>,
     pub fg: Rgb,
     pub bg: Rgb,
+    pub position: Position,
+    /// The program wants mouse clicks for itself.
+    pub mouse_taken: bool,
+    pub has_selection: bool,
 }
 
 /// Far more than 10,000 ordinary lines need.
@@ -61,11 +96,46 @@ const MAX_HISTORY_BYTES: usize = 256 << 20;
 /// Longest text drawn in one cell. Real characters, joined emoji included, are shorter.
 const MAX_CELL_BYTES: usize = 64;
 
-struct Replies(Vec<u8>);
+#[derive(Default)]
+struct Replies {
+    out: Vec<u8>,
+    size: Option<SizeReportSize>,
+}
 
 impl OnPtyWrite for Replies {
     fn on_pty_write(&mut self, _: &Terminal<'_>, data: &[u8]) {
-        self.0.extend_from_slice(data);
+        self.out.extend_from_slice(data);
+    }
+}
+
+impl OnSize for Replies {
+    fn on_size(&mut self, _: &Terminal<'_>) -> Option<SizeReportSize> {
+        self.size
+    }
+}
+
+impl OnXtversion for Replies {
+    fn on_xtversion<'t>(&mut self, _: &'t Terminal<'_>) -> Option<&'t [u8]> {
+        Some(b"SshTabs")
+    }
+}
+
+// vim, tmux and others ask this at start and wait for the answer.
+impl OnDeviceAttributes for Replies {
+    fn on_device_attributes(&mut self, _: &Terminal<'_>) -> Option<DeviceAttributes> {
+        const PRIMARY: PrimaryDeviceAttributes = PrimaryDeviceAttributes::new(
+            ConformanceLevel::VT220,
+            &[DeviceAttributeFeature::ANSI_COLOR],
+        );
+        Some(DeviceAttributes {
+            primary: PRIMARY,
+            secondary: SecondaryDeviceAttributes {
+                device_type: DeviceType::VT220,
+                firmware_version: 1,
+                rom_cartridge: 0,
+            },
+            tertiary: TertiaryDeviceAttributes::default(),
+        })
     }
 }
 
@@ -76,6 +146,15 @@ pub struct Term {
     cells: CellIterator<'static>,
     cache: Vec<Arc<Vec<Run>>>,
     cols: u16,
+    height: u16,
+    cell: (u32, u32),
+    selection_bg: Option<Rgb>,
+    bold_is_bright: bool,
+    recolor: bool,
+    input: input::Input,
+    find: Option<find::Find>,
+    /// Columns to highlight in each row, as last drawn.
+    marks: Vec<Vec<(u16, u16)>>,
 }
 
 impl Term {
@@ -89,8 +168,11 @@ impl Term {
         // enough for the lines asked for, but never let a hostile server use it all.
         terminal.set_scrollback_max_bytes(MAX_HISTORY_BYTES)?;
         terminal
-            .register_effects(Replies(Vec::new()))?
-            .with_on_pty_write()?;
+            .register_effects(Replies::default())?
+            .with_on_pty_write()?
+            .with_on_size()?
+            .with_on_xtversion()?
+            .with_on_device_attributes()?;
         Ok(Self {
             terminal,
             render: RenderState::new()?,
@@ -98,7 +180,37 @@ impl Term {
             cells: CellIterator::new()?,
             cache: Vec::new(),
             cols,
+            height: rows,
+            cell: (8, 16),
+            selection_bg: None,
+            bold_is_bright: false,
+            recolor: false,
+            input: input::Input::new()?,
+            find: None,
+            marks: Vec::new(),
         })
+    }
+
+    pub fn set_theme(&mut self, theme: &Theme) -> Result<()> {
+        let c = |c: Rgb| libghostty_vt::color::Rgb { r: c.0, g: c.1, b: c.2 };
+        let mut palette = libghostty_vt::color::Palette::default();
+        for (i, color) in theme.colors.iter().enumerate() {
+            palette.set(PaletteIndex(i as u8), c(*color));
+        }
+        self.terminal
+            .set_default_fg_color(Some(c(theme.foreground)))?
+            .set_default_bg_color(Some(c(theme.background)))?
+            .set_default_cursor_color(Some(c(theme.cursor)))?
+            .set_default_color_palette(Some(palette))?;
+        self.selection_bg = Some(theme.selection);
+        self.bold_is_bright = theme.bold_is_bright;
+        self.recolor = true;
+        Ok(())
+    }
+
+    /// The program asked for drawing to wait until its update is complete.
+    pub fn holding(&self) -> bool {
+        self.terminal.mode(Mode::SYNC_OUTPUT).unwrap_or(false)
     }
 
     pub fn write(&mut self, data: &[u8]) {
@@ -106,7 +218,15 @@ impl Term {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> Result<()> {
-        self.cols = cols;
+        (self.cols, self.height, self.cell) = (cols, rows, (cell_w.max(1), cell_h.max(1)));
+        if let Ok(replies) = self.terminal.effect_handler_mut::<Replies>() {
+            replies.size = Some(SizeReportSize {
+                rows,
+                columns: cols,
+                cell_width: cell_w,
+                cell_height: cell_h,
+            });
+        }
         Ok(self.terminal.resize(cols, rows, cell_w, cell_h).map(|_| ())?)
     }
 
@@ -115,11 +235,20 @@ impl Term {
         Ok(self.terminal.scroll_viewport(ScrollViewport::Delta(delta_rows))?)
     }
 
-    /// Bytes the terminal wants sent back to the program, such as cursor reports.
+    /// Shows the row this far from the start of the history.
+    pub fn scroll_to(&mut self, top: usize) -> Result<()> {
+        Ok(self.terminal.scroll_viewport(ScrollViewport::Row(top))?)
+    }
+
+    pub fn scroll_to_bottom(&mut self) -> Result<()> {
+        Ok(self.terminal.scroll_viewport(ScrollViewport::Bottom)?)
+    }
+
+    /// Bytes to send to the program: what the user typed, and answers such as cursor reports.
     pub fn take_replies(&mut self) -> Vec<u8> {
         self.terminal
             .effect_handler_mut::<Replies>()
-            .map(|r| std::mem::take(&mut r.0))
+            .map(|r| std::mem::take(&mut r.out))
             .unwrap_or_default()
     }
 
@@ -130,20 +259,34 @@ impl Term {
 
     /// Builds the current frame. Rows that did not change keep the same `Arc`.
     pub fn frame(&mut self) -> Result<Frame> {
+        let marks = match &mut self.find {
+            Some(find) => find.marks(&self.terminal, self.height)?,
+            None => Vec::new(),
+        };
+        let bar = self.terminal.scrollbar()?;
+        let mouse_taken = self.terminal.is_mouse_tracking()?;
+        let has_selection = self.terminal.selection()?.is_some();
         let snapshot = self.render.update(&self.terminal)?;
         let colors = snapshot.colors()?;
         let (def_fg, def_bg) = (Rgb::from(colors.foreground), Rgb::from(colors.background));
         let dirty = snapshot.dirty()?;
         let height = usize::from(snapshot.rows()?);
-        let rebuild_all = dirty == Dirty::Full || self.cache.len() != height;
+        let selection_bg = self.selection_bg.unwrap_or_else(|| mix(def_fg, def_bg));
+        let mark_bg = mix(selection_bg, def_bg);
+        let recolor = std::mem::take(&mut self.recolor);
+        let rebuild_all = recolor || dirty == Dirty::Full || self.cache.len() != height;
+        let marks_changed = marks != self.marks;
         self.cache.resize_with(height, Default::default);
 
-        if rebuild_all || dirty != Dirty::Clean {
+        if rebuild_all || marks_changed || dirty != Dirty::Clean {
             let mut text = String::new();
             let mut rows = self.rows.update(&snapshot)?;
             let mut y = 0;
             while let Some(row) = rows.next() {
-                if rebuild_all || row.dirty()? {
+                let row_marks = marks.get(y).map_or(&[][..], Vec::as_slice);
+                let old_marks = self.marks.get(y).map_or(&[][..], Vec::as_slice);
+                if rebuild_all || row_marks != old_marks || row.dirty()? {
+                    let selected = row.selection()?;
                     let mut runs: Vec<Run> = Vec::new();
                     let mut col = 0u16;
                     let mut cells = self.cells.update(row)?;
@@ -158,6 +301,12 @@ impl Term {
                         let mut hidden = false;
                         if cell.has_styling()? {
                             let s = cell.style()?;
+                            if self.bold_is_bright
+                                && s.bold
+                                && let StyleColor::Palette(PaletteIndex(n @ 0..8)) = s.fg_color
+                            {
+                                fg = colors.palette[usize::from(n) + 8].into();
+                            }
                             if s.inverse {
                                 let old = fg;
                                 fg = bg.unwrap_or(def_bg);
@@ -169,6 +318,11 @@ impl Term {
                             (bold, italic, strike) = (s.bold, s.italic, s.strikethrough);
                             underline = s.underline != Underline::None;
                             hidden = s.invisible;
+                        }
+                        if selected.is_some_and(|s| (s.start_x..=s.end_x).contains(&here)) {
+                            bg = Some(selection_bg);
+                        } else if row_marks.iter().any(|m| (m.0..=m.1).contains(&here)) {
+                            bg = Some(mark_bg);
                         }
                         if len == 0 && bg.is_none() && !underline && !strike {
                             continue;
@@ -224,14 +378,33 @@ impl Term {
             }
         }
         snapshot.clean()?;
+        self.marks = marks;
 
         let c = snapshot.cursor()?;
         let cursor = c.viewport.filter(|_| c.visible).map(|v| Cursor {
             col: v.x,
             row: v.y,
             color: colors.cursor.map_or(def_fg, Rgb::from),
+            shape: match c.visual_style {
+                CursorStyle::Bar => Shape::Bar,
+                CursorStyle::Underline => Shape::Underline,
+                _ => Shape::Block,
+            },
         });
-        Ok(Frame { cols: self.cols, rows: self.cache.clone(), cursor, fg: def_fg, bg: def_bg })
+        Ok(Frame {
+            cols: self.cols,
+            rows: self.cache.clone(),
+            cursor,
+            fg: def_fg,
+            bg: def_bg,
+            position: Position {
+                top: bar.offset as usize,
+                shown: bar.len as usize,
+                total: bar.total as usize,
+            },
+            mouse_taken,
+            has_selection,
+        })
     }
 }
 
@@ -290,6 +463,54 @@ mod tests {
         t.write(b"\x1b[6n");
         assert_eq!(t.take_replies(), b"\x1b[1;1R");
         assert!(t.take_replies().is_empty());
+    }
+
+    #[test]
+    fn answers_what_programs_ask_at_start() {
+        let mut t = Term::new(80, 24, 100).unwrap();
+        t.resize(100, 30, 9, 20).unwrap();
+        t.write(b"\x1b[c");
+        assert_eq!(t.take_replies(), b"\x1b[?62;22c");
+        t.write(b"\x1b[18t");
+        assert_eq!(t.take_replies(), b"\x1b[8;30;100t");
+        t.write(b"\x1b[>q");
+        assert_eq!(t.take_replies(), b"\x1bP>|SshTabs\x1b\\");
+    }
+
+    #[test]
+    fn servers_cannot_touch_the_clipboard_or_read_the_title() {
+        let mut t = Term::new(80, 24, 100).unwrap();
+        t.write(b"\x1b]52;c;aGk=\x07\x1b]52;c;?\x07");
+        t.write(b"\x1b]2;rm -rf\x07\x1b[21t");
+        assert!(t.take_replies().is_empty());
+    }
+
+    #[test]
+    fn theme_colours_apply_to_text_already_shown() {
+        let mut t = Term::new(80, 24, 100).unwrap();
+        t.write(b"plain \x1b[1;31mred");
+        t.frame().unwrap();
+        let mut theme = crate::store::built_in()[0].clone();
+        theme.colors[1] = Rgb(1, 2, 3);
+        theme.colors[9] = Rgb(4, 5, 6);
+        theme.background = Rgb(7, 7, 7);
+        theme.bold_is_bright = false;
+        t.set_theme(&theme).unwrap();
+        let f = t.frame().unwrap();
+        assert_eq!((f.bg, f.rows[0][1].fg), (Rgb(7, 7, 7), Rgb(1, 2, 3)));
+        theme.bold_is_bright = true;
+        t.set_theme(&theme).unwrap();
+        assert_eq!(t.frame().unwrap().rows[0][1].fg, Rgb(4, 5, 6));
+    }
+
+    #[test]
+    fn cursor_shapes() {
+        let mut t = Term::new(80, 24, 100).unwrap();
+        assert_eq!(t.frame().unwrap().cursor.unwrap().shape, Shape::Block);
+        t.write(b"\x1b[6 q");
+        assert_eq!(t.frame().unwrap().cursor.unwrap().shape, Shape::Bar);
+        t.write(b"\x1b[4 q");
+        assert_eq!(t.frame().unwrap().cursor.unwrap().shape, Shape::Underline);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::{keys, store::TunnelKind};
 const PASSWORD: &str = "pw-in-test";
 
 #[derive(Clone, Copy, PartialEq)]
-enum Shell {
+pub(crate) enum Shell {
     Echo,
     Flood,
     /// Accepts typing but never reads it.
@@ -23,19 +23,19 @@ enum Shell {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Ask {
+pub(crate) enum Ask {
     Password,
     Code,
     PasswordThenCode,
 }
 
 #[derive(Clone)]
-struct Setup {
-    kex: Option<Vec<russh::kex::Name>>,
-    methods: Vec<MethodKind>,
-    login_key: Option<PublicKey>,
-    ask: Ask,
-    shell: Shell,
+pub(crate) struct Setup {
+    pub kex: Option<Vec<russh::kex::Name>>,
+    pub methods: Vec<MethodKind>,
+    pub login_key: Option<PublicKey>,
+    pub ask: Ask,
+    pub shell: Shell,
 }
 
 impl Default for Setup {
@@ -50,9 +50,9 @@ impl Default for Setup {
     }
 }
 
-struct TestServer {
-    port: u16,
-    key: PublicKey,
+pub(crate) struct TestServer {
+    pub port: u16,
+    pub key: PublicKey,
     /// Every credential the server was shown, in order.
     seen: Arc<Mutex<Vec<String>>>,
     task: AbortHandle,
@@ -66,7 +66,7 @@ impl Drop for TestServer {
 }
 
 impl TestServer {
-    async fn start(setup: Setup) -> Self {
+    pub async fn start(setup: Setup) -> Self {
         let key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
         let public = key.public_key().clone();
         let mut config = server::Config::default();
@@ -104,7 +104,7 @@ impl TestServer {
         Self { port, key: public, seen, task: task.abort_handle(), connections }
     }
 
-    fn cut(&self) {
+    pub fn cut(&self) {
         self.connections.lock().unwrap().abort_all();
     }
 
@@ -246,7 +246,7 @@ struct Tab {
     dir: tempfile::TempDir,
 }
 
-fn options(server: &TestServer, dir: &tempfile::TempDir) -> Options {
+pub(crate) fn options(server: &TestServer, dir: &tempfile::TempDir) -> Options {
     Options {
         host: "127.0.0.1".into(),
         port: server.port,

@@ -698,4 +698,4 @@ async fn session(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
