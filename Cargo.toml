@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/app"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +13,22 @@ sshtabs-core = { path = "crates/core" }
 libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs", rev = "2ebb50de3415da4fe3c473f3a10951347a268c87", features = ["link-dynamic"] }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 anyhow = "1"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+zeroize = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+# "ring" instead of the default "aws-lc-rs", which needs the NASM assembler to build on Windows.
+russh = { version = "=0.67.1", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-mlkem-nistp", "kex-sntrup", "key-ecdsa", "key-mldsa", "key-rsa", "key-encryption", "hash-sha1"] }
+gpui_renderer_d3d11 = "=0.3.0"
+windows = "0.62"
+windows-registry = "0.6"
+tempfile = "3"
+
+[patch.crates-io]
+# GPUI has no way to choose CPU drawing. See the "SshTabs change" notes in this copy.
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 
 [profile.dev.package."*"]
 opt-level = 2

@@ -21,6 +21,8 @@ struct Glyph {
 
 type Style = (bool, bool);
 
+const MAX_REMEMBERED: usize = 8192;
+
 pub struct Painter {
     family: SharedString,
     font_size: Pixels,
@@ -114,6 +116,13 @@ impl Painter {
     }
 
     pub fn paint(&mut self, frame: &Frame, area: Bounds<Pixels>, window: &mut Window, _: &mut App) {
+        // The server chooses the characters, so do not remember them without end.
+        if self.chars.len() > MAX_REMEMBERED {
+            self.chars.clear();
+        }
+        if self.clusters.len() > MAX_REMEMBERED {
+            self.clusters.clear();
+        }
         let origin = area.origin;
         let cell = self.cell;
         let at = |col: u16, row: usize| -> Point<Pixels> {

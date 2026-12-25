@@ -4,6 +4,8 @@
 //!   cargo run --release --example bare -- --bench      times full redraws, then closes
 //!   cargo run --release --example bare -- --bench 200x50
 //!
+//! Add --cpu to draw with the CPU.
+//!
 //! The local shell exists only for this test. It is not part of the app.
 
 use std::{
@@ -246,6 +248,9 @@ impl Render for Bare {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bench = args.iter().any(|a| a == "--bench");
+    if args.iter().any(|a| a == "--cpu") {
+        gpui_renderer_d3d11::force_software_rendering();
+    }
     let sample = args.iter().any(|a| a == "--sample");
     let fixed = args.iter().find_map(|a| {
         let (c, r) = a.split_once('x')?;
@@ -292,6 +297,8 @@ fn main() {
             } else {
                 WindowBounds::Windowed(bounds)
             }),
+            // GPUI would otherwise drop to 30 frames per second behind other windows.
+            inactive_frame_interval: None,
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {

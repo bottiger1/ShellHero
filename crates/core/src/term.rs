@@ -56,6 +56,11 @@ pub struct Frame {
     pub bg: Rgb,
 }
 
+/// Far more than 10,000 ordinary lines need.
+const MAX_HISTORY_BYTES: usize = 256 << 20;
+/// Longest text drawn in one cell. Real characters, joined emoji included, are shorter.
+const MAX_CELL_BYTES: usize = 64;
+
 struct Replies(Vec<u8>);
 
 impl OnPtyWrite for Replies {
@@ -80,9 +85,9 @@ impl Term {
         // never gets fewer lines than they asked for.
         let spare = if scrollback_lines == 0 { 0 } else { 1000 };
         terminal.set_scrollback_max_lines(scrollback_lines.saturating_add(spare))?;
-        // Ghostty also limits history by memory, by default to a few hundred lines.
-        // The line limit alone keeps it bounded.
-        terminal.set_scrollback_max_bytes(usize::MAX)?;
+        // Ghostty also limits history by memory, by default to a few hundred lines. Allow
+        // enough for the lines asked for, but never let a hostile server use it all.
+        terminal.set_scrollback_max_bytes(MAX_HISTORY_BYTES)?;
         terminal
             .register_effects(Replies(Vec::new()))?
             .with_on_pty_write()?;
@@ -173,6 +178,7 @@ impl Term {
                             text.push(' ');
                         } else {
                             cell.graphemes_utf8(&mut text)?;
+                            text.truncate(text.floor_char_boundary(MAX_CELL_BYTES));
                         }
                         let wide = len > 0 && cell.raw_cell()?.wide()? == libghostty_vt::screen::CellWide::Wide;
                         let cluster = wide || (len > 1 && !hidden);
@@ -307,6 +313,20 @@ mod tests {
         t.frame().unwrap();
         t.scroll(-3).unwrap();
         assert_eq!(t.frame().unwrap().rows[0][0].text, "line13");
+    }
+
+    #[test]
+    fn hostile_output_stays_bounded() {
+        let mut t = Term::new(200, 50, 10_000).unwrap();
+        // Every cell has its own colour and a pile of combining marks.
+        let marks = "\u{301}".repeat(100);
+        for n in 0..200_000u32 {
+            t.write(format!("\x1b[38;2;{};{};{}me{marks}", n >> 16, (n >> 8) & 255, n & 255).as_bytes());
+        }
+        let used = t.terminal.memory_usage();
+        eprintln!("hostile history: {used:?}");
+        let f = t.frame().unwrap();
+        assert!(f.rows.iter().flat_map(|r| r.iter()).all(|r| !r.cluster || r.text.len() <= MAX_CELL_BYTES));
     }
 
     #[test]

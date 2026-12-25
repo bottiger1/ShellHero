@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 sshtabs-core.workspace = true
 gpui-kit.workspace = true
+gpui_renderer_d3d11.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
