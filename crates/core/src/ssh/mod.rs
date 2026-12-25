@@ -107,8 +107,11 @@ pub enum Question {
         reply: oneshot::Sender<bool>,
     },
     Prompts {
+        /// Always worded by this app.
         title: String,
-        instructions: String,
+        /// Set when the server wrote the prompts. Holds anything else it wants to say.
+        /// Show it as the server's words: it may imitate this app to get a passphrase.
+        from_server: Option<String>,
         prompts: Vec<Prompt>,
         /// One answer per prompt.
         reply: oneshot::Sender<Vec<Zeroizing<String>>>,
@@ -198,6 +201,8 @@ pub enum Event {
     Output(bytes::Bytes),
     /// A line from the app itself, not from the server's shell.
     Notice(String),
+    /// The server's greeting. To be labelled as such, because it can say anything.
+    Banner(String),
     Ask(Question),
     Connected(Connected),
     Tunnels(Vec<TunnelStatus>),
@@ -320,7 +325,7 @@ impl client::Handler for Client {
     type Error = russh::Error;
 
     async fn auth_banner(&mut self, banner: &str, _: &mut client::Session) -> Result<(), Self::Error> {
-        self.events.notice(clean(banner)).await;
+        let _ = self.events.out.send(Event::Banner(clean(banner))).await;
         Ok(())
     }
 
@@ -502,7 +507,7 @@ async fn session(
     let mut user = options.user.clone();
     if user.is_empty() {
         let prompts = vec![Prompt { text: "Username".into(), echo: true }];
-        user = auth::ask(events, &format!("Log in to {}", options.host), "", prompts)
+        user = auth::ask(events, &format!("Log in to {}", options.host), None, prompts)
             .await?
             .pop()
             .unwrap_or_default()

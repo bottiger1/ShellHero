@@ -180,8 +180,10 @@ impl Tunnels {
 
     async fn start_remote(&self, id: u64, t: &Tunnel) -> Result<(), String> {
         let addr = match t.listen_addr.trim() {
+            // Blank asks for every interface in the protocol, so it takes an explicit `*`.
             "*" => String::new(),
-            other => other.to_owned(),
+            "" => "localhost".into(),
+            other => other.trim_matches(['[', ']']).to_owned(),
         };
         // Registered first, because connections can arrive before the reply does.
         self.remotes.lock().push(Incoming {

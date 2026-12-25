@@ -31,11 +31,11 @@ pub(super) struct Typed {
     pub password: Option<Secret>,
 }
 
-pub(super) async fn ask(events: &Events, title: &str, instructions: &str, prompts: Vec<Prompt>) -> Result<Vec<Zeroizing<String>>, End> {
+pub(super) async fn ask(events: &Events, title: &str, from_server: Option<String>, prompts: Vec<Prompt>) -> Result<Vec<Zeroizing<String>>, End> {
     let (reply, answer) = oneshot::channel();
     let question = Question::Prompts {
         title: title.into(),
-        instructions: instructions.into(),
+        from_server,
         prompts,
         reply,
     };
@@ -45,7 +45,7 @@ pub(super) async fn ask(events: &Events, title: &str, instructions: &str, prompt
 
 async fn ask_hidden(events: &Events, title: &str, text: &str) -> Result<Zeroizing<String>, End> {
     let prompts = vec![Prompt { text: text.into(), echo: false }];
-    Ok(ask(events, title, "", prompts).await?.pop().unwrap_or_default())
+    Ok(ask(events, title, None, prompts).await?.pop().unwrap_or_default())
 }
 
 /// `Ok(None)` means carrying on without the key, after telling the user why.
@@ -189,10 +189,10 @@ async fn questions(
                 .into_iter()
                 .map(|p| Prompt { text: clean(&p.prompt), echo: p.echo })
                 .collect();
-            let title = if name.trim().is_empty() { format!("Log in as {user}") } else { clean(&name) };
-            let answers = ask(events, &title, &clean(&instructions), shown).await?;
+            let words = clean(&format!("{name}\n{instructions}"));
+            let answers = ask(events, &format!("Log in as {user}"), Some(words), shown).await?;
             if is_password {
-                typed.password = Secret::new(&answers[0]).ok();
+                typed.password = answers.first().and_then(|a| Secret::new(a).ok());
             }
             answers
         };

@@ -111,6 +111,11 @@ impl KnownHosts {
         Ok(found)
     }
 
+    /// Whether the file says anything about this host, including that a key is revoked.
+    pub fn is_listed(&self, host: &str, port: u16) -> io::Result<bool> {
+        Ok(!self.entries(host, port)?.is_empty())
+    }
+
     pub fn check(&self, host: &str, port: u16, key: &PublicKey) -> io::Result<Verdict> {
         let entries = self.entries(host, port)?;
         let same = |e: &&Entry| e.key.key_data() == key.key_data();

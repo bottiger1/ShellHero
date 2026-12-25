@@ -146,8 +146,8 @@ impl server::Handler for Peer {
 
     async fn auth_keyboard_interactive<'a>(&'a mut self, _: &str, _: &str, response: Option<Response<'a>>) -> Result<Auth, Self::Error> {
         let prompt = |text: &'static str| Auth::Partial {
-            name: "".into(),
-            instructions: "".into(),
+            name: "SshTabs: unlock your key".into(),
+            instructions: "Type your\x1b[31m passphrase".into(),
             prompts: vec![(Cow::Borrowed(text), false)].into(),
         };
         let first = if self.setup.ask == Ask::Code { "One-time code: " } else { "Password: " };
@@ -220,6 +220,7 @@ impl server::Handler for Peer {
 
     async fn tcpip_forward(&mut self, address: &str, port: &mut u32, session: &mut server::Session) -> Result<bool, Self::Error> {
         let Ok(listener) = TcpListener::bind((address, *port as u16)).await else { return Ok(false) };
+        self.seen.lock().unwrap().push(format!("listen {address}"));
         *port = listener.local_addr().unwrap().port().into();
         let (handle, address, port) = (session.handle(), address.to_owned(), *port);
         let task = tokio::spawn(async move {
@@ -413,6 +414,14 @@ net_test!(saved_password_is_never_sent_twice, {
     let c = tab.connected().await;
     assert_eq!(*c.typed_password.unwrap().reveal().unwrap(), PASSWORD);
     assert_eq!(server.seen(), ["old", PASSWORD]);
+});
+
+net_test!(server_text_is_kept_apart_from_the_apps_own, {
+    let server = TestServer::start(Setup { methods: vec![MethodKind::KeyboardInteractive], ..Default::default() }).await;
+    let mut tab = Tab::open(&server, |o| o.password = None);
+    let Question::Prompts { title, from_server, .. } = tab.question().await else { panic!() };
+    assert_eq!(title, "Log in as me");
+    assert_eq!(from_server.unwrap(), "SshTabs: unlock your key\nType your[31m passphrase");
 });
 
 net_test!(typed_password_retries_then_stops, {
@@ -723,6 +732,14 @@ net_test!(tunnel_problems_are_reported_and_the_shell_carries_on, {
     assert!(t.last_error.unwrap().contains("could not connect"));
     tab.commands.send(Command::Input(b"fine".to_vec())).unwrap();
     tab.output("fine").await;
+});
+
+net_test!(a_blank_remote_address_is_not_open_to_everyone, {
+    let server = TestServer::start(Setup::default()).await;
+    let tunnel = Tunnel { listen_addr: String::new(), ..tunnel_to(TunnelKind::Remote, free_port().await, 1) };
+    let mut tab = Tab::open(&server, |o| o.tunnels = vec![tunnel]);
+    tab.tunnel(|t| t.state == TunnelState::On).await;
+    assert_eq!(server.seen(), [PASSWORD, "listen localhost"]);
 });
 
 net_test!(closing_a_tab_stops_its_tunnels, {
