@@ -3,6 +3,7 @@
 use std::{
     fs::{self, File},
     io::Write,
+    os::windows::io::FromRawHandle,
     path::{Path, PathBuf},
 };
 
@@ -16,14 +17,15 @@ use russh::keys::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree},
+        Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree},
         Security::{
             Authorization::{
                 ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
             },
-            DACL_SECURITY_INFORMATION, GetTokenInformation, PSECURITY_DESCRIPTOR,
-            SetFileSecurityW, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+            TOKEN_USER, TokenUser,
         },
+        Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE},
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     },
     core::{HSTRING, PWSTR},
@@ -198,15 +200,13 @@ impl KeyPair {
 
 fn write_new(path: &Path, data: &[u8], private: bool) -> Result<(), KeyError> {
     let io = |source| KeyError::Io { path: path.into(), source };
-    let mut file = File::create_new(path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => KeyError::Exists(path.into()),
-        _ => io(e),
+    let mut file = if private { create_private(path) } else { File::create_new(path) }.map_err(|e| {
+        match e.kind() {
+            std::io::ErrorKind::AlreadyExists => KeyError::Exists(path.into()),
+            _ => io(e),
+        }
     })?;
-    // Restrict the file while it is still empty.
-    let result = if private { restrict_to_user(path) } else { Ok(()) }
-        .and_then(|()| file.write_all(data))
-        .and_then(|()| file.sync_all());
-    if let Err(e) = result {
+    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
         drop(file);
         // This file was created a moment ago by this function and is incomplete.
         let _ = fs::remove_file(path);
@@ -240,16 +240,32 @@ fn current_user_sid() -> windows::core::Result<String> {
     }
 }
 
-/// Leaves access to this user and Windows itself, which is what OpenSSH insists on.
-fn restrict_to_user(path: &Path) -> std::io::Result<()> {
+/// Creates a file that only this user and Windows itself can open, which is what OpenSSH
+/// insists on. The restriction is there from the start, so nobody can open it in between.
+fn create_private(path: &Path) -> std::io::Result<File> {
     let sid = current_user_sid()?;
     let rules = HSTRING::from(format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)"));
     unsafe {
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         ConvertStringSecurityDescriptorToSecurityDescriptorW(&rules, 1, &mut descriptor, None)?;
-        let done = SetFileSecurityW(&HSTRING::from(path), DACL_SECURITY_INFORMATION, descriptor).ok();
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        let handle = CreateFileW(
+            &HSTRING::from(path),
+            GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            Some(&attributes),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        );
+        // Read the error before LocalFree can change it.
+        let handle = handle.map_err(|_| std::io::Error::last_os_error());
         LocalFree(Some(HLOCAL(descriptor.0)));
-        Ok(done?)
+        Ok(File::from_raw_handle(handle?.0))
     }
 }
 

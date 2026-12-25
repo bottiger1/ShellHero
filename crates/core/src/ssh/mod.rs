@@ -1,0 +1,696 @@
+//! One SSH connection: reaching the server, checking it, logging in, the shell and tunnels.
+
+mod auth;
+mod kex;
+pub mod known_hosts;
+mod socks;
+mod tunnel;
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use russh::{
+    AlgorithmKind, Channel, ChannelMsg, ChannelOpenFailure, Disconnect,
+    client::{self, ChannelOpenHandle, DisconnectReason, Msg},
+    keys::{HashAlg, PublicKeyOrCertificate},
+};
+use tokio::{
+    io::{AsyncWriteExt, BufReader, copy, copy_buf, split},
+    net::TcpStream,
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
+};
+use zeroize::Zeroizing;
+
+use crate::store::{KeyChoice, PqMode, Proxy, Secret, Server, Settings, Tunnel};
+use known_hosts::{KnownHosts, Verdict};
+pub use tunnel::{TunnelState, TunnelStatus};
+
+/// Messages that only say it ended. A better reason replaces them when there is one.
+const LOST: &str = "The connection was lost.";
+const CLOSED: &str = "The server closed the connection.";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a server may stay silent before login, not counting time spent on questions.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Everything needed to connect, with global settings already applied.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: Option<Secret>,
+    pub key: Option<PathBuf>,
+    pub passphrase: Option<Secret>,
+    pub proxy: Option<Proxy>,
+    pub post_quantum: PqMode,
+    pub keepalive: Option<Duration>,
+    pub tunnels: Vec<Tunnel>,
+    pub known_hosts: KnownHosts,
+    pub cols: u16,
+    pub rows: u16,
+    #[cfg(test)]
+    pub panic: bool,
+}
+
+impl Options {
+    pub fn new(server: &Server, settings: &Settings) -> Self {
+        let (key, passphrase) = match &server.key {
+            KeyChoice::Default => {
+                (settings.default_key.clone(), settings.default_key_passphrase.clone())
+            }
+            KeyChoice::Path(p) => (Some(p.clone()), server.key_passphrase.clone()),
+            KeyChoice::None => (None, None),
+        };
+        Self {
+            host: server.host.trim().into(),
+            port: server.port,
+            user: server.username.trim().into(),
+            password: server.password.clone(),
+            key,
+            passphrase,
+            proxy: server.proxy.clone(),
+            post_quantum: server.post_quantum.unwrap_or(settings.post_quantum),
+            keepalive: (settings.keepalive_seconds > 0)
+                .then(|| Duration::from_secs(settings.keepalive_seconds.into())),
+            tunnels: server.tunnels.clone(),
+            known_hosts: KnownHosts::default_path(),
+            cols: 80,
+            rows: 24,
+            #[cfg(test)]
+            panic: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    pub text: String,
+    /// Whether typing may be shown.
+    pub echo: bool,
+}
+
+/// Something only the user can answer. Dropping `reply` cancels the connection.
+#[derive(Debug)]
+pub enum Question {
+    HostKey {
+        host: String,
+        kind: String,
+        fingerprint: String,
+        reply: oneshot::Sender<bool>,
+    },
+    Prompts {
+        title: String,
+        instructions: String,
+        prompts: Vec<Prompt>,
+        /// One answer per prompt.
+        reply: oneshot::Sender<Vec<Zeroizing<String>>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndKind {
+    /// The user closed or cancelled it, or the shell ended.
+    Normal,
+    /// The server's key is not the one on record.
+    HostKeyChanged { host: String, port: u16, old: Vec<String>, new: String },
+    /// Post-quantum is required and the server has none.
+    NoPostQuantum,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct End {
+    pub kind: EndKind,
+    pub message: String,
+}
+
+impl End {
+    fn normal(message: impl Into<String>) -> Self {
+        Self { kind: EndKind::Normal, message: message.into() }
+    }
+
+    fn error(message: impl Into<String>) -> Self {
+        Self { kind: EndKind::Error, message: message.into() }
+    }
+
+    fn cancelled() -> Self {
+        Self::normal("Cancelled.")
+    }
+}
+
+impl From<russh::Error> for End {
+    fn from(e: russh::Error) -> Self {
+        use russh::Error as E;
+        End::error(match e {
+            E::NoCommonAlgo { kind, theirs, .. } => {
+                let what = match kind {
+                    AlgorithmKind::Kex => "key exchange",
+                    AlgorithmKind::Key => "server key",
+                    AlgorithmKind::Cipher => "encryption",
+                    AlgorithmKind::Compression => "compression",
+                    AlgorithmKind::Mac => "integrity check",
+                };
+                format!("This app and the server have no {what} method in common. The server offers: {}.", clean(&theirs.join(", ")))
+            }
+            E::KeepaliveTimeout => "The server stopped responding.".into(),
+            E::IO(e) => lost(&e),
+            E::Version => "This does not look like an SSH server.".into(),
+            E::Disconnect | E::HUP | E::SendError | E::RecvError => CLOSED.into(),
+            e => format!("Connection failed: {e}."),
+        })
+    }
+}
+
+fn lost(e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::ConnectionRefused => "The server refused the connection. Nothing is listening on that port.".into(),
+        K::TimedOut => "The server did not answer.".into(),
+        K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::UnexpectedEof => {
+            LOST.into()
+        }
+        K::NetworkUnreachable | K::HostUnreachable => "The server cannot be reached from this network.".into(),
+        _ => format!("Connection failed: {e}."),
+    }
+}
+
+#[derive(Debug)]
+pub struct Connected {
+    /// Key exchange method in use.
+    pub kex: String,
+    pub post_quantum: bool,
+    /// A password the user just typed that worked, ready to be saved if they want.
+    pub typed_password: Option<Secret>,
+    /// The username that was used.
+    pub user: String,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Output(bytes::Bytes),
+    /// A line from the app itself, not from the server's shell.
+    Notice(String),
+    Ask(Question),
+    Connected(Connected),
+    Tunnels(Vec<TunnelStatus>),
+    /// Always the last event.
+    Closed(End),
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    StartTunnel(u64),
+    StopTunnel(u64),
+    AddTunnel(Tunnel),
+    RemoveTunnel(u64),
+    Close,
+}
+
+/// Makes server text safe to show: no escape sequences, and not endless.
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .filter(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(4000)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+#[derive(Clone)]
+struct Events {
+    out: mpsc::Sender<Event>,
+    /// True while a question waits for the user, so timeouts do not count.
+    asking: Arc<AtomicBool>,
+}
+
+impl Events {
+    async fn send(&self, event: Event) -> Result<(), End> {
+        self.out.send(event).await.map_err(|_| End::cancelled())
+    }
+
+    async fn notice(&self, text: String) {
+        let _ = self.out.send(Event::Notice(text)).await;
+    }
+
+    async fn ask(&self, question: Question) -> Result<(), End> {
+        self.send(Event::Ask(question)).await
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    kex: String,
+    /// Why the handler gave up, when it knows better than russh.
+    end: Option<End>,
+}
+
+type SharedRef = Arc<Mutex<Shared>>;
+
+fn lock(shared: &SharedRef) -> std::sync::MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) struct Client {
+    host: String,
+    port: u16,
+    known_hosts: KnownHosts,
+    events: Events,
+    shared: SharedRef,
+    /// Closes when the network connection is gone.
+    alive: watch::Receiver<()>,
+    remotes: tunnel::Remotes,
+    notes: mpsc::UnboundedSender<(u64, String)>,
+}
+
+impl Client {
+    async fn verify(&self, key: &russh::keys::PublicKey) -> Result<(), End> {
+        let named = known_hosts::host_name(&self.host, self.port);
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let verdict = self.known_hosts.check(&self.host, self.port, key).map_err(|e| {
+            End::error(format!("Cannot check the server's identity: {} could not be read ({e}).", self.known_hosts.0.display()))
+        })?;
+        match verdict {
+            Verdict::Known => Ok(()),
+            Verdict::Revoked => Err(End::error("This server's key is marked as revoked in known_hosts. Not connecting.")),
+            Verdict::Changed(old) => Err(End {
+                kind: EndKind::HostKeyChanged {
+                    host: self.host.clone(),
+                    port: self.port,
+                    old,
+                    new: format!("{} {fingerprint}", key.algorithm()),
+                },
+                message: "The server's identity has changed. Someone may be intercepting the connection, or the server was reinstalled. Nothing was sent.".into(),
+            }),
+            Verdict::Unknown => {
+                let (reply, answer) = oneshot::channel();
+                self.events
+                    .ask(Question::HostKey { host: named, kind: key.algorithm().to_string(), fingerprint, reply })
+                    .await?;
+                self.events.asking.store(true, Ordering::Relaxed);
+                let mut alive = self.alive.clone();
+                let answer = tokio::select! {
+                    a = answer => a.unwrap_or(false),
+                    _ = alive.changed() => return Err(End::error("The connection was lost while waiting for an answer.")),
+                };
+                self.events.asking.store(false, Ordering::Relaxed);
+                if !answer {
+                    return Err(End::cancelled());
+                }
+                if let Err(e) = self.known_hosts.add(&self.host, self.port, key) {
+                    self.events.notice(format!("The server's key could not be remembered: {e}.")).await;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl client::Handler for Client {
+    type Error = russh::Error;
+
+    async fn auth_banner(&mut self, banner: &str, _: &mut client::Session) -> Result<(), Self::Error> {
+        self.events.notice(clean(banner)).await;
+        Ok(())
+    }
+
+    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        match self.verify(&key.public_key()).await {
+            Ok(()) => Ok(true),
+            Err(end) => {
+                lock(&self.shared).end = Some(end);
+                Ok(false)
+            }
+        }
+    }
+
+    async fn kex_done(&mut self, _: Option<&[u8]>, names: &russh::Names, _: &mut client::Session) -> Result<(), Self::Error> {
+        lock(&self.shared).kex = names.kex.as_ref().to_owned();
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _: &str,
+        _: u32,
+        reply: ChannelOpenHandle,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let notes = self.notes.clone();
+        // Not one of our tunnels: `reply` is dropped, which refuses it.
+        self.remotes.route(connected_address, connected_port, |id, host, port| async move {
+            let connect = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)));
+            match connect.await {
+                Ok(Ok(socket)) => {
+                    let _ = socket.set_nodelay(true);
+                    reply.accept().await;
+                    tunnel::carry(channel.into_stream(), socket).await;
+                }
+                _ => {
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                    let _ = notes.send((id, format!("this PC could not connect to {host} port {port}")));
+                }
+            }
+        });
+        Ok(())
+    }
+
+    async fn disconnected(&mut self, reason: DisconnectReason<Self::Error>) -> Result<(), Self::Error> {
+        let mut shared = lock(&self.shared);
+        match reason {
+            DisconnectReason::ReceivedDisconnect(info) => {
+                let text = clean(&info.message);
+                shared.end.get_or_insert(End::error(if text.is_empty() {
+                    CLOSED.into()
+                } else {
+                    format!("The server closed the connection: {text}")
+                }));
+                Ok(())
+            }
+            DisconnectReason::Error(e) => {
+                // Kept in one place because the original can only be used once.
+                if shared.end.is_none() && !matches!(e, russh::Error::UnknownKey | russh::Error::NoCommonAlgo { .. }) {
+                    shared.end = Some(match &e {
+                        russh::Error::IO(io) => End::error(lost(io)),
+                        russh::Error::KeepaliveTimeout => End::error("The server stopped responding."),
+                        russh::Error::HUP | russh::Error::Disconnect => End::error(LOST),
+                        _ => return Err(e),
+                    });
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Starts connecting. Everything that happens arrives as events.
+///
+/// The event queue is short on purpose. When the terminal cannot keep up, reading stops and
+/// the server has to wait, so memory use stays small.
+pub fn connect(options: Options, runtime: &tokio::runtime::Handle) -> (mpsc::UnboundedSender<Command>, mpsc::Receiver<Event>) {
+    let (commands, mut inbox) = mpsc::unbounded_channel();
+    let (out, events) = mpsc::channel(32);
+    runtime.spawn(async move {
+        let (forward, queue) = mpsc::unbounded_channel();
+        let sender = Events { out: out.clone(), asking: Arc::default() };
+        let mut work = JoinSet::new();
+        work.spawn(run(options, queue, sender));
+        let end = loop {
+            tokio::select! {
+                command = inbox.recv() => match command {
+                    None | Some(Command::Close) => {
+                        work.shutdown().await;
+                        break End::normal("Closed.");
+                    }
+                    Some(command) => { let _ = forward.send(command); }
+                },
+                Some(result) = work.join_next() => break match result {
+                    Ok(end) => end,
+                    // A bug in one connection must only end that tab.
+                    Err(_) => End::error("Something went wrong inside the app, so this connection was closed."),
+                },
+            }
+        };
+        let _ = out.send(Event::Closed(end)).await;
+    });
+    (commands, events)
+}
+
+async fn run(options: Options, commands: mpsc::UnboundedReceiver<Command>, events: Events) -> End {
+    let shared = SharedRef::default();
+    match session(options, commands, &events, &shared).await {
+        Ok(end) => end,
+        Err(end) if [LOST, CLOSED].contains(&end.message.as_str()) => {
+            // The handler learns the reason a moment after the channel closes.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            lock(&shared).end.take().unwrap_or(end)
+        }
+        Err(end) => end,
+    }
+}
+
+async fn open_socket(options: &Options) -> Result<TcpStream, End> {
+    let reach = |host: String, port: u16| async move {
+        let connect = async {
+            let mut last = None;
+            for addr in tokio::net::lookup_host((host.as_str(), port)).await.map_err(|_| End::error(format!("Cannot find a server called {host}.")))? {
+                match TcpStream::connect(addr).await {
+                    Ok(socket) => return Ok(socket),
+                    Err(e) => last = Some(e),
+                }
+            }
+            Err(End::error(last.map_or_else(|| format!("Cannot find a server called {host}."), |e| lost(&e))))
+        };
+        tokio::time::timeout(CONNECT_TIMEOUT, connect)
+            .await
+            .unwrap_or_else(|_| Err(End::error("The server did not answer.")))
+    };
+    let host = options.host.trim_matches(['[', ']']).to_owned();
+    let Some(proxy) = options.proxy.as_ref().filter(|p| !p.host.trim().is_empty()) else {
+        return reach(host, options.port).await;
+    };
+    let through = |e: End| End::error(format!("Proxy: {}", e.message));
+    let mut socket = reach(proxy.host.trim().into(), proxy.port).await.map_err(through)?;
+    let password = proxy.password.as_ref().map(Secret::reveal).transpose().map_err(|e| End::error(format!("Proxy: {e}.")))?;
+    let login = (!proxy.username.is_empty())
+        .then(|| (proxy.username.as_str(), password.as_ref().map_or("", |p| p.as_str())));
+    tokio::time::timeout(CONNECT_TIMEOUT, socks::connect(&mut socket, &host, options.port, login))
+        .await
+        .map_err(|_| End::error("The proxy did not answer."))?
+        .map_err(|e| End::error(format!("Proxy: {e}.")))?;
+    Ok(socket)
+}
+
+/// Runs `work` until the network connection goes away. Used while waiting for the user.
+async fn while_alive<T>(alive: &watch::Receiver<()>, work: impl Future<Output = Result<T, End>>) -> Result<T, End> {
+    let mut alive = alive.clone();
+    tokio::pin!(work);
+    tokio::select! {
+        result = &mut work => return result,
+        _ = alive.changed() => {}
+    }
+    // Let a login that failed at the same moment give its own, better reason.
+    tokio::time::timeout(Duration::from_millis(300), work)
+        .await
+        .unwrap_or_else(|_| Err(End::error(LOST)))
+}
+
+async fn session(
+    options: Options,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    events: &Events,
+    shared: &SharedRef,
+) -> Result<End, End> {
+    #[cfg(test)]
+    assert!(!options.panic, "test panic");
+    // Dropped with this function, which ends everything belonging to the connection.
+    let mut background = JoinSet::new();
+
+    let mut user = options.user.clone();
+    if user.is_empty() {
+        let prompts = vec![Prompt { text: "Username".into(), echo: true }];
+        user = auth::ask(events, &format!("Log in to {}", options.host), "", prompts)
+            .await?
+            .pop()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+    }
+
+    let socket = open_socket(&options).await?;
+    let _ = socket.set_nodelay(true);
+    // The connection goes through a small pipe so that losing it is noticed even while
+    // russh is waiting for an answer about the server's key.
+    let (pipe, inner) = tokio::io::duplex(256 * 1024);
+    let (still_alive, alive) = watch::channel(());
+    background.spawn(async move {
+        let (net_read, mut net_write) = socket.into_split();
+        let (mut pipe_read, mut pipe_write) = split(pipe);
+        let mut net_read = BufReader::with_capacity(64 * 1024, net_read);
+        tokio::select! {
+            _ = copy_buf(&mut net_read, &mut pipe_write) => {}
+            _ = copy(&mut pipe_read, &mut net_write) => {}
+        }
+        let _ = pipe_write.shutdown().await;
+        drop(still_alive);
+    });
+
+    let known = options.known_hosts.algorithms(&options.host, options.port).unwrap_or_default();
+    let mut config = client::Config::default();
+    config.preferred = kex::preferred(options.post_quantum, &known);
+    config.inactivity_timeout = None;
+    config.keepalive_interval = options.keepalive;
+    config.keepalive_max = 3;
+    let remotes = tunnel::Remotes::default();
+    let (notes, mut notes_in) = mpsc::unbounded_channel();
+    let client = Client {
+        host: options.host.clone(),
+        port: options.port,
+        known_hosts: options.known_hosts.clone(),
+        events: events.clone(),
+        shared: shared.clone(),
+        alive: alive.clone(),
+        remotes: remotes.clone(),
+        notes: notes.clone(),
+    };
+    let patience = async {
+        let mut waited = Duration::ZERO;
+        while waited < HANDSHAKE_TIMEOUT {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if !events.asking.load(Ordering::Relaxed) {
+                waited += Duration::from_secs(1);
+            }
+        }
+    };
+    let mut handle = tokio::select! {
+        connected = client::connect_stream(Arc::new(config), inner, client) => connected.map_err(|e| {
+            if let Some(end) = lock(shared).end.take() {
+                return end;
+            }
+            match e {
+                russh::Error::NoCommonAlgo { kind: AlgorithmKind::Kex, .. } if options.post_quantum == PqMode::Require => End {
+                    kind: EndKind::NoPostQuantum,
+                    message: "This server has no post-quantum encryption, and your settings require it. Nothing was sent.".into(),
+                },
+                e => e.into(),
+            }
+        })?,
+        () = patience => return Err(End::error("The server accepted the connection but did not respond. It may not be an SSH server.")),
+    };
+
+    let login = auth::Login {
+        user: user.clone(),
+        password: options.password.clone(),
+        key: options.key.clone(),
+        passphrase: options.passphrase.clone(),
+    };
+    let typed = while_alive(&alive, auth::log_in(&mut handle, login, events)).await?;
+
+    let channel = handle.channel_open_session().await?;
+    let (mut reader, writer) = channel.split();
+    let (mut cols, mut rows) = (options.cols, options.rows);
+    // The window may have changed size during login.
+    let mut waiting = Vec::new();
+    while let Ok(command) = commands.try_recv() {
+        match command {
+            Command::Resize { cols: c, rows: r } => (cols, rows) = (c, r),
+            other => waiting.push(other),
+        }
+    }
+    writer.request_pty(true, "xterm-256color", cols.into(), rows.into(), 0, 0, &[]).await?;
+    writer.request_shell(true).await?;
+
+    let kex = lock(shared).kex.clone();
+    events
+        .send(Event::Connected(Connected {
+            post_quantum: kex::is_post_quantum(&kex),
+            kex,
+            typed_password: typed.password,
+            user,
+        }))
+        .await?;
+
+    let output = events.clone();
+    let mut shell = JoinSet::new();
+    shell.spawn(async move {
+        let mut status = None;
+        while let Some(message) = reader.wait().await {
+            match message {
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                    if output.send(Event::Output(data)).await.is_err() {
+                        break;
+                    }
+                }
+                ChannelMsg::ExitStatus { exit_status } => status = Some(format!("The session ended (exit status {exit_status}).")),
+                ChannelMsg::ExitSignal { .. } => status = Some("The session was ended by the server.".into()),
+                ChannelMsg::Failure => output.notice("The server refused to start a shell or terminal.".into()).await,
+                ChannelMsg::Close => {
+                    status.get_or_insert("The session ended.".into());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        status
+    });
+
+    // Typing gets its own task: a server that stops reading must not block anything else.
+    let writer = Arc::new(writer);
+    let (input, mut typed_input) = mpsc::unbounded_channel::<Vec<u8>>();
+    let sender = writer.clone();
+    background.spawn(async move {
+        while let Some(data) = typed_input.recv().await {
+            for piece in data.chunks(16 * 1024) {
+                if sender.data_bytes(piece.to_vec()).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+
+    let handle = Arc::new(handle);
+    let mut tunnels = tunnel::Tunnels::new(handle.clone(), remotes, notes, options.tunnels.clone());
+    let mut to_start = tunnels.auto_start();
+    to_start.reverse();
+    events.send(Event::Tunnels(tunnels.statuses())).await?;
+    waiting.reverse();
+
+    loop {
+        let command = if let Some(command) = waiting.pop() {
+            command
+        } else if let Some(id) = to_start.pop() {
+            Command::StartTunnel(id)
+        } else {
+            tokio::select! {
+                ended = shell.join_next() => {
+                    if let Some(Ok(Some(status))) = ended {
+                        let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
+                        return Ok(End::normal(status));
+                    }
+                    return Err(End::error(LOST));
+                }
+                Some(command) = commands.recv() => command,
+                Some((id, text)) = notes_in.recv() => {
+                    tunnels.note(id, text);
+                    events.send(Event::Tunnels(tunnels.statuses())).await?;
+                    continue;
+                }
+            }
+        };
+        match command {
+            Command::Input(data) => {
+                let _ = input.send(data);
+                continue;
+            }
+            Command::Resize { cols, rows } => {
+                let _ = writer.window_change(cols.into(), rows.into(), 0, 0).await;
+                continue;
+            }
+            Command::StartTunnel(id) => tunnels.start(id).await,
+            Command::StopTunnel(id) => tunnels.stop(id).await,
+            Command::AddTunnel(tunnel) => {
+                let id = tunnels.add(tunnel);
+                tunnels.start(id).await;
+            }
+            Command::RemoveTunnel(id) => tunnels.remove(id).await,
+            Command::Close => return Ok(End::normal("Closed.")),
+        }
+        events.send(Event::Tunnels(tunnels.statuses())).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests;

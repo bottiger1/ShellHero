@@ -7253,10 +7253,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bytes",
+ "hmac",
  "libghostty-vt",
  "russh",
  "serde",
  "serde_json",
+ "sha1",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
