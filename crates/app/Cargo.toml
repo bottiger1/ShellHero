@@ -8,8 +8,13 @@ publish.workspace = true
 sshtabs-core.workspace = true
 gpui-kit.workspace = true
 gpui_renderer_d3d11.workspace = true
+raw-window-handle = "0.6"
+tokio.workspace = true
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+zeroize.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
 async-channel = "2"
 portable-pty = "0.9"
+russh.workspace = true

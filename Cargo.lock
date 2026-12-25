@@ -7244,7 +7244,12 @@ dependencies = [
  "gpui-kit",
  "gpui_renderer_d3d11",
  "portable-pty",
+ "raw-window-handle",
+ "russh",
  "sshtabs-core",
+ "tokio",
+ "windows 0.62.2",
+ "zeroize",
 ]
 
 [[package]]

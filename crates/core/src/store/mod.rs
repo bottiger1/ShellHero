@@ -368,6 +368,91 @@ impl Store {
     pub fn server(&self, id: &str) -> Option<&Server> {
         self.servers.iter().find(|s| s.id == id)
     }
+
+    /// Adds the server, or replaces the one with the same id.
+    pub fn put_server(&mut self, server: Server) {
+        match self.servers.iter_mut().find(|s| s.id == server.id) {
+            Some(old) => *old = server,
+            None => self.servers.push(server),
+        }
+    }
+
+    /// Every folder, including parents and those only named by a server, sorted.
+    pub fn all_folders(&self) -> Vec<String> {
+        let mut all = std::collections::BTreeSet::new();
+        for path in self.folders.iter().chain(self.servers.iter().map(|s| &s.folder)) {
+            let path = clean_folder(path);
+            all.extend(path.match_indices('/').map(|(i, _)| path[..i].to_owned()));
+            if !path.is_empty() {
+                all.insert(path);
+            }
+        }
+        all.into_iter().collect()
+    }
+
+    /// Renames or moves a folder with everything in it.
+    pub fn rename_folder(&mut self, from: &str, to: &str) {
+        let to = clean_folder(to);
+        // Moving a folder into itself has no meaning.
+        if to.is_empty() || inside(&to, from) && to != from {
+            return;
+        }
+        // Keep the parents, which may only exist because of this folder.
+        self.folders = self.all_folders();
+        for path in self.folders.iter_mut().chain(self.servers.iter_mut().map(|s| &mut s.folder)) {
+            if inside(path, from) {
+                *path = format!("{to}{}", &path[from.len()..]);
+            }
+        }
+        self.folders.sort();
+        self.folders.dedup();
+    }
+
+    pub fn servers_in(&self, folder: &str) -> usize {
+        self.servers.iter().filter(|s| inside(&s.folder, folder)).count()
+    }
+
+    /// Deletes a folder with everything in it.
+    pub fn delete_folder(&mut self, folder: &str) {
+        self.folders = self.all_folders();
+        self.folders.retain(|f| !inside(f, folder));
+        self.servers.retain(|s| !inside(&s.folder, folder));
+    }
+}
+
+fn inside(path: &str, folder: &str) -> bool {
+    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Removes empty and padded parts, as in `/Work//web /`.
+pub fn clean_folder(path: &str) -> String {
+    path.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
+}
+
+/// Reads `user@host:port`, where user and port may be left out. IPv6 addresses with a port
+/// need brackets.
+pub fn parse_address(text: &str) -> Result<Server, String> {
+    let text = text.trim();
+    let text = text.strip_prefix("ssh://").unwrap_or(text).trim_end_matches('/');
+    // The host cannot hold an @, but some usernames do.
+    let (user, rest) = text.rsplit_once('@').unwrap_or(("", text));
+    let (host, port) = if let Some(rest) = rest.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or("The closing ] is missing.")?;
+        (host, after.strip_prefix(':'))
+    } else {
+        match rest.split_once(':') {
+            Some((host, port)) if !port.contains(':') => (host, Some(port)),
+            _ => (rest, None),
+        }
+    };
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return Err("Type a server name or address, such as me@example.com:22.".into());
+    }
+    let port = match port {
+        None => 22,
+        Some(p) => p.parse().ok().filter(|p| *p > 0).ok_or("The port must be a number from 1 to 65535.")?,
+    };
+    Ok(Server { host: host.into(), port, username: user.into(), ..Default::default() })
 }
 
 #[cfg(test)]
@@ -384,6 +469,38 @@ mod tests {
             tunnels: vec![Tunnel { listen_port: 8080, ..Default::default() }],
             theme: Some("Nord".into()),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.servers = vec![sample(), Server { folder: "Works".into(), ..Default::default() }];
+        s.folders = vec!["Empty".into()];
+        assert_eq!(s.all_folders(), ["Empty", "Work", "Work/EU", "Works"]);
+        s.rename_folder("Work/EU", "Work/ Asia /x");
+        assert_eq!(s.servers[0].folder, "Work/Asia/x");
+        s.rename_folder("Work", "Job");
+        assert_eq!((s.servers[0].folder.as_str(), s.servers[1].folder.as_str()), ("Job/Asia/x", "Works"));
+        s.rename_folder("Job", "Job/Inside");
+        assert_eq!(s.servers_in("Job"), 1);
+        s.delete_folder("Job/Asia");
+        assert_eq!((s.servers.len(), s.all_folders().contains(&"Job".into())), (1, true));
+    }
+
+    #[test]
+    fn addresses() {
+        let parse = |t: &str| parse_address(t).map(|s| (s.username, s.host, s.port));
+        let ok = |u: &str, h: &str, p| Ok((u.to_string(), h.to_string(), p));
+        assert_eq!(parse("example.com"), ok("", "example.com", 22));
+        assert_eq!(parse(" me@example.com:2222 "), ok("me", "example.com", 2222));
+        assert_eq!(parse("me@corp@example.com"), ok("me@corp", "example.com", 22));
+        assert_eq!(parse("ssh://me@10.0.0.1/"), ok("me", "10.0.0.1", 22));
+        assert_eq!(parse("me@[2001:db8::1]:23"), ok("me", "2001:db8::1", 23));
+        assert_eq!(parse("2001:db8::1"), ok("", "2001:db8::1", 22));
+        for bad in ["", "me@", "a b", "host:0", "host:99999", "host:x", "[::1"] {
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 

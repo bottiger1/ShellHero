@@ -1,0 +1,938 @@
+//! One tab: draws the terminal and sends it keys, mouse and pasted text.
+
+use std::{ops::Range, time::Instant};
+
+use gpui_kit::{
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, Subscription, Task, UTF16Selection, Window,
+    component::{
+        ActiveTheme as _, IconName, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
+        menu::{ContextMenuExt as _, PopupMenuItem},
+    },
+    Entity, actions, canvas, div, point, prelude::*, px, size,
+};
+use sshtabs_core::{
+    live::{self, FromTab, ToTab},
+    pacer::{Pacer, WindowState, on_battery},
+    ssh::{Command, End, EndKind, Event, Options, Question, TunnelStatus, known_hosts::KnownHosts},
+    store::{PqMode, Secret, Server},
+    term::{self, Found, Frame, KeyPress, Mods, MouseAction},
+};
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use zeroize::Zeroizing;
+
+use crate::{
+    platform,
+    shared::{Shared, theme_for},
+    terminal_view::{Painter, hsla},
+};
+
+actions!(terminal, [Copy, Paste, Find, FindNext, FindPrevious, FindClose]);
+
+/// Space around the text, so it does not touch the window's edge.
+const PADDING: Pixels = px(4.);
+const SCROLLBAR: Pixels = px(10.);
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Connecting,
+    Connected { kex: String, post_quantum: bool },
+    Closed(End),
+}
+
+pub enum TabEvent {
+    /// The title, status or tunnels changed.
+    Changed,
+}
+
+enum Asking {
+    HostKey { host: String, kind: String, fingerprint: String, reply: oneshot::Sender<bool> },
+    Prompts {
+        title: String,
+        from_server: Option<String>,
+        prompts: Vec<(String, Entity<InputState>)>,
+        reply: oneshot::Sender<Vec<Zeroizing<String>>>,
+        _enter: Vec<Subscription>,
+    },
+}
+
+struct FindBar {
+    input: Entity<InputState>,
+    found: Found,
+    _changes: Subscription,
+}
+
+pub struct TabView {
+    pub server: Server,
+    /// Set when the user renamed the tab.
+    pub name: Option<String>,
+    pub status: Status,
+    pub tunnels: Vec<TunnelStatus>,
+    to: UnboundedSender<ToTab>,
+    frame: Option<Box<Frame>>,
+    painter: Option<Painter>,
+    grid: (u16, u16, u32, u32),
+    /// Where the text is, without padding.
+    area: Bounds<Pixels>,
+    pacer: Pacer,
+    /// The terminal has been asked for a frame that has not come yet.
+    asked: bool,
+    waiting: Option<Task<()>>,
+    asking: Option<Asking>,
+    save_offer: Option<Secret>,
+    find: Option<FindBar>,
+    composing: Option<String>,
+    held: Option<term::Button>,
+    dragging_bar: bool,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+    _receive: Task<()>,
+}
+
+impl EventEmitter<TabEvent> for TabView {}
+
+impl Focusable for TabView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+fn mods(m: gpui_kit::Modifiers) -> Mods {
+    Mods { ctrl: m.control, alt: m.alt, shift: m.shift, win: m.platform }
+}
+
+fn button(b: MouseButton) -> Option<term::Button> {
+    match b {
+        MouseButton::Left => Some(term::Button::Left),
+        MouseButton::Middle => Some(term::Button::Middle),
+        MouseButton::Right => Some(term::Button::Right),
+        MouseButton::Navigate(_) => None,
+    }
+}
+
+impl TabView {
+    pub fn new(server: Server, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let shared = Shared::get(cx);
+        let started = live::start(
+            shared.runtime.clone(),
+            shared.store.settings.scrollback,
+            theme_for(cx, &server),
+        );
+        let limits = Shared::settings(cx).frame_limits;
+        let (to, status, receive) = match started {
+            Ok((to, mut from)) => {
+                let receive = cx.spawn_in(window, async move |this, cx| {
+                    while let Some(message) = from.recv().await {
+                        if this.update_in(cx, |this, window, cx| this.receive(message, window, cx)).is_err() {
+                            return;
+                        }
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        this.closed(End {
+                            kind: EndKind::Error,
+                            message: "This tab stopped because of an error inside the app. Close it and open it again.".into(),
+                        }, cx);
+                    });
+                });
+                (to, Status::Connecting, receive)
+            }
+            Err(e) => {
+                let (to, _) = tokio::sync::mpsc::unbounded_channel();
+                let end = End { kind: EndKind::Error, message: format!("The tab could not start: {e}.") };
+                (to, Status::Closed(end), Task::ready(()))
+            }
+        };
+        let focus = cx.focus_handle();
+        let subscriptions = vec![
+            cx.on_focus(&focus, window, |this, _, cx| this.focused(true, cx)),
+            cx.on_blur(&focus, window, |this, _, cx| this.focused(false, cx)),
+            // Coming back to the window must not wait for the background limit.
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.waiting = None;
+                this.ask_for_frame(window, cx);
+                cx.notify();
+            }),
+            cx.observe_window_bounds(window, |this, window, cx| this.ask_for_frame(window, cx)),
+            cx.observe_global_in::<Shared>(window, |this, _, cx| {
+                this.pacer.limits = Shared::settings(cx).frame_limits;
+                this.painter = None;
+                this.send(ToTab::Theme(theme_for(cx, &this.server)));
+                cx.notify();
+            }),
+        ];
+        let mut this = Self {
+            server,
+            name: None,
+            status,
+            tunnels: Vec::new(),
+            to,
+            frame: None,
+            painter: None,
+            grid: (0, 0, 0, 0),
+            area: Bounds::default(),
+            pacer: Pacer::new(limits),
+            asked: false,
+            waiting: None,
+            asking: None,
+            save_offer: None,
+            find: None,
+            composing: None,
+            held: None,
+            dragging_bar: false,
+            focus,
+            _subscriptions: subscriptions,
+            _receive: receive,
+        };
+        if this.status == Status::Connecting {
+            this.connect(cx);
+        }
+        this
+    }
+
+    pub fn title(&self) -> SharedString {
+        let s = &self.server;
+        match &self.name {
+            Some(name) => name.clone().into(),
+            None if s.name.is_empty() => s.host.clone().into(),
+            None => s.name.clone().into(),
+        }
+    }
+
+    /// An empty name goes back to the server's own.
+    pub fn rename(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.name = (!name.is_empty()).then(|| name.to_owned());
+        self.changed(cx);
+    }
+
+    /// Puts the keyboard where it is needed: a waiting question, or the terminal.
+    pub fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.asking {
+            Some(Asking::Prompts { prompts, .. }) if !prompts.is_empty() => {
+                prompts[0].1.update(cx, |s, cx| s.focus(window, cx));
+            }
+            _ => self.focus.focus(window, cx),
+        }
+        self.ask_for_frame(window, cx);
+    }
+
+    pub fn is_open(&self) -> bool {
+        !matches!(self.status, Status::Closed(_))
+    }
+
+    pub fn session(&self, command: Command) {
+        self.send(ToTab::Session(command));
+    }
+
+    fn send(&self, message: ToTab) {
+        // The thread only stops with the tab, or after an error that is already shown.
+        let _ = self.to.send(message);
+    }
+
+    pub fn connect(&mut self, cx: &mut Context<Self>) {
+        let store = &Shared::get(cx).store;
+        // It may have been edited since.
+        if let Some(saved) = store.server(&self.server.id) {
+            self.server = saved.clone();
+        }
+        let options = Options::new(&self.server, &store.settings);
+        self.send(ToTab::Connect(Box::new(options)));
+        self.status = Status::Connecting;
+        self.asking = None;
+        self.save_offer = None;
+        self.tunnels.clear();
+        self.changed(cx);
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(TabEvent::Changed);
+        cx.notify();
+    }
+
+    fn closed(&mut self, end: End, cx: &mut Context<Self>) {
+        self.status = Status::Closed(end);
+        self.asking = None;
+        self.save_offer = None;
+        self.tunnels.clear();
+        self.changed(cx);
+    }
+
+    fn receive(&mut self, message: FromTab, window: &mut Window, cx: &mut Context<Self>) {
+        match message {
+            FromTab::Frame(frame) => {
+                self.frame = Some(frame);
+                self.asked = false;
+                cx.notify();
+            }
+            FromTab::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            FromTab::Found(found) => {
+                if let Some(find) = &mut self.find {
+                    find.found = found;
+                    cx.notify();
+                }
+            }
+            FromTab::Session(event) => match event {
+                Event::Ask(question) => self.ask(question, window, cx),
+                Event::Connected(c) => {
+                    self.status = Status::Connected { kex: c.kex, post_quantum: c.post_quantum };
+                    let saved = Shared::get(cx).store.server(&self.server.id).is_some();
+                    self.save_offer = c.typed_password.filter(|_| saved);
+                    if self.asking.take().is_some() {
+                        self.focus.focus(window, cx);
+                    }
+                    self.changed(cx);
+                }
+                Event::Tunnels(tunnels) => {
+                    self.tunnels = tunnels;
+                    self.changed(cx);
+                }
+                Event::Closed(end) => {
+                    let had_question = self.asking.is_some();
+                    self.closed(end, cx);
+                    if had_question {
+                        self.focus.focus(window, cx);
+                    }
+                }
+                Event::Output(_) | Event::Notice(_) | Event::Banner(_) => {}
+            },
+        }
+    }
+
+    fn ask(&mut self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
+        let was_focused = self.focus.is_focused(window) || self.asking.is_some();
+        self.asking = Some(match question {
+            Question::HostKey { host, kind, fingerprint, reply } => {
+                Asking::HostKey { host, kind, fingerprint, reply }
+            }
+            Question::Prompts { title, from_server, prompts, reply } => {
+                let last = prompts.len().saturating_sub(1);
+                let prompts: Vec<_> = prompts
+                    .into_iter()
+                    .map(|p| (p.text, cx.new(|cx| InputState::new(window, cx).masked(!p.echo))))
+                    .collect();
+                let enter = (0..prompts.len())
+                    .map(|i| {
+                        let next = prompts.get(i + 1).map(|p| p.1.clone());
+                        cx.subscribe_in(&prompts[i].1, window, move |this, _, e: &InputEvent, window, cx| {
+                            if let InputEvent::PressEnter { .. } = e {
+                                match &next {
+                                    Some(next) if i < last => next.update(cx, |s, cx| s.focus(window, cx)),
+                                    _ => this.answer(true, window, cx),
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                if was_focused && let Some((_, first)) = prompts.first() {
+                    first.update(cx, |s, cx| s.focus(window, cx));
+                }
+                Asking::Prompts { title, from_server, prompts, reply, _enter: enter }
+            }
+        });
+        self.changed(cx);
+    }
+
+    fn answer(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.asking.take() {
+            Some(Asking::HostKey { reply, .. }) => {
+                let _ = reply.send(accept);
+            }
+            Some(Asking::Prompts { prompts, reply, .. }) if accept => {
+                let answers =
+                    prompts.iter().map(|p| Zeroizing::new(p.1.read(cx).value().to_string())).collect();
+                let _ = reply.send(answers);
+            }
+            // Dropping the reply cancels the connection.
+            _ => {}
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn save_password(&mut self, cx: &mut Context<Self>) {
+        let Some(password) = self.save_offer.take() else { return };
+        let id = self.server.id.clone();
+        let saved = Shared::change(cx, |store| {
+            if let Some(s) = store.servers.iter_mut().find(|s| s.id == id) {
+                s.password = Some(password);
+            }
+        });
+        if let Err(e) = saved {
+            crate::alert(&e, cx);
+        }
+        cx.notify();
+    }
+
+    fn focused(&mut self, gained: bool, cx: &mut Context<Self>) {
+        self.send(ToTab::Focus(gained));
+        cx.notify();
+    }
+
+    // --- Drawing
+
+    /// Asks the terminal for its next frame, now or when the frame limits allow it.
+    fn ask_for_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asked || self.waiting.is_some() {
+            return;
+        }
+        let state = WindowState {
+            refresh: window.refresh_interval(cx),
+            foreground: window.is_window_active(),
+            minimized: platform::is_minimized(window),
+            on_battery: on_battery(),
+        };
+        let now = Instant::now();
+        match self.pacer.next_draw(now, state) {
+            // Restoring the window asks again.
+            None => {}
+            Some(at) if at <= now => {
+                self.asked = true;
+                self.send(ToTab::Draw);
+            }
+            Some(at) => {
+                self.waiting = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(at - now).await;
+                    let _ = this.update(cx, |this, _| {
+                        this.waiting = None;
+                        this.asked = true;
+                        this.send(ToTab::Draw);
+                    });
+                }));
+            }
+        }
+    }
+
+    fn fit(&mut self, outer: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.painter.as_ref().is_none_or(|p| p.is_stale(window)) {
+            let shared = Shared::get(cx);
+            let font = shared.store.settings.font.clone();
+            self.painter = Some(Painter::new(font, shared.font_size(), window));
+        }
+        let painter = self.painter.as_ref().unwrap();
+        self.area = Bounds::new(
+            outer.origin + point(PADDING, PADDING),
+            size(
+                (outer.size.width - PADDING * 2. - SCROLLBAR).max(px(1.)),
+                (outer.size.height - PADDING * 2.).max(px(1.)),
+            ),
+        );
+        let (cols, rows) = painter.grid(self.area.size);
+        let (cell_w, cell_h) = painter.cell_px();
+        if self.grid != (cols, rows, cell_w, cell_h) {
+            self.grid = (cols, rows, cell_w, cell_h);
+            self.send(ToTab::Resize { cols, rows, cell_w, cell_h });
+        }
+    }
+
+    fn paint(&mut self, outer: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.focus.is_focused(window) && window.is_window_active();
+        if let (Some(frame), Some(painter)) = (&self.frame, &mut self.painter) {
+            painter.paint(frame, self.area, focused, self.composing.as_deref(), window, cx);
+            if let Some((_, thumb)) = scrollbar(frame, outer) {
+                window.paint_quad(gpui_kit::fill(thumb, hsla(frame.fg).opacity(0.35)).corner_radii(px(3.)));
+            }
+        }
+        self.pacer.drew(Instant::now());
+        self.ask_for_frame(window, cx);
+    }
+
+    // --- Mouse
+
+    fn cell_position(&self, at: Point<Pixels>, window: &Window) -> (f64, f64) {
+        let at = (at - self.area.origin) * window.scale_factor();
+        (f32::from(at.x).into(), f32::from(at.y).into())
+    }
+
+    fn mouse(&self, action: MouseAction, at: Point<Pixels>, m: gpui_kit::Modifiers, window: &Window) {
+        let (x, y) = self.cell_position(at, window);
+        self.send(ToTab::Mouse(term::Mouse { action, x, y, mods: mods(m) }));
+    }
+
+    fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        let outer = self.outer();
+        if e.button == MouseButton::Left && e.position.x >= outer.right() - SCROLLBAR {
+            self.dragging_bar = true;
+            self.drag_bar(e.position.y);
+            return;
+        }
+        if let Some(b) = button(e.button) {
+            // With the menu the release goes elsewhere.
+            if b != term::Button::Right || self.program_has_mouse(window) {
+                self.held = Some(b);
+            }
+            self.mouse(MouseAction::Press(b), e.position, e.modifiers, window);
+        }
+    }
+
+    fn mouse_moved(&mut self, e: &MouseMoveEvent, window: &mut Window) {
+        if self.dragging_bar {
+            self.drag_bar(e.position.y);
+        } else if self.held.is_some()
+            || (self.outer().contains(&e.position) && self.frame.as_ref().is_some_and(|f| f.mouse_taken))
+        {
+            self.mouse(MouseAction::Move(self.held), e.position, e.modifiers, window);
+        }
+    }
+
+    fn mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window) {
+        self.dragging_bar = false;
+        if self.held.is_some() && button(e.button) == self.held {
+            let b = self.held.take().unwrap();
+            self.mouse(MouseAction::Release(b), e.position, e.modifiers, window);
+        }
+    }
+
+    fn outer(&self) -> Bounds<Pixels> {
+        let a = self.area;
+        Bounds::new(
+            a.origin - point(PADDING, PADDING),
+            size(a.size.width + PADDING * 2. + SCROLLBAR, a.size.height + PADDING * 2.),
+        )
+    }
+
+    fn drag_bar(&self, y: Pixels) {
+        if let Some(p) = self.frame.as_ref().map(|f| f.position) {
+            let part = f32::from(y - self.area.top()) / f32::from(self.area.size.height);
+            let top = part.clamp(0., 1.) * p.total as f32 - p.shown as f32 / 2.;
+            self.send(ToTab::ScrollTo((top.max(0.) as usize).min(p.total.saturating_sub(p.shown))));
+        }
+    }
+
+    fn program_has_mouse(&self, window: &Window) -> bool {
+        self.frame.as_ref().is_some_and(|f| f.mouse_taken) && !window.modifiers().shift
+    }
+
+    fn wheel(&mut self, e: &ScrollEvent, window: &mut Window, _: &mut Context<Self>) {
+        let rows = match e.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => {
+                f32::from(p.y) / self.painter.as_ref().map_or(16., |p| f32::from(p.cell.height))
+            }
+        };
+        let (x, y) = self.cell_position(e.position, window);
+        self.send(ToTab::Wheel { rows: f64::from(-rows), x, y, mods: mods(e.modifiers) });
+    }
+
+    // --- Keys
+
+    fn key_down(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let m = k.modifiers;
+        // Windows' own shortcuts.
+        if m.platform || (m.alt && !m.control && matches!(k.key.as_str(), "f4" | "space")) {
+            return;
+        }
+        let typed = k.key_char.is_some() && !m.control && !m.alt;
+        // Text comes back through the input method as `replace_text_in_range`, which also
+        // takes care of dead keys and AltGr.
+        if typed || e.prefer_character_input {
+            return;
+        }
+        cx.stop_propagation();
+        if let Status::Closed(_) = self.status {
+            if k.key == "enter" && !e.is_held {
+                self.connect(cx);
+            }
+            return;
+        }
+        self.send(ToTab::Key(KeyPress { key: k.key.clone(), mods: mods(m), repeat: e.is_held }));
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, _: &mut Context<Self>) {
+        self.send(ToTab::Copy);
+    }
+
+    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_open() && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            self.send(ToTab::Paste(text));
+        }
+    }
+
+    // --- Find
+
+    fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        let input = match &self.find {
+            Some(bar) => bar.input.clone(),
+            None => {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
+                let changes = cx.subscribe_in(&input, window, |this, input, e: &InputEvent, _, cx| match e {
+                    InputEvent::Change => this.send(ToTab::Find(input.read(cx).value().to_string())),
+                    InputEvent::PressEnter { shift, .. } => this.send(ToTab::FindStep { older: !shift }),
+                    _ => {}
+                });
+                self.find = Some(FindBar { input: input.clone(), found: Found::default(), _changes: changes });
+                input
+            }
+        };
+        input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn find_close(&mut self, _: &FindClose, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.take().is_some() {
+            self.send(ToTab::FindEnd);
+            self.focus.focus(window, cx);
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    // --- Panels over the terminal
+
+    fn render_find(&self, bar: &FindBar, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let count = match bar.found {
+            Found { total: 0, .. } => "No results".to_string(),
+            Found { current, total } => format!("{current} of {total}"),
+        };
+        div()
+            .key_context("FindBar")
+            .on_action(cx.listener(Self::find_close))
+            .absolute()
+            .top_2()
+            .right_4()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_md()
+            .occlude()
+            .child(div().w(px(200.)).child(Input::new(&bar.input).small()))
+            .child(div().w(px(80.)).text_sm().text_color(cx.theme().muted_foreground).child(count))
+            .child(Button::new("older").ghost().small().icon(IconName::ChevronUp).tooltip("Older (Enter)").on_click(
+                cx.listener(|this, _, _, _| this.send(ToTab::FindStep { older: true })),
+            ))
+            .child(Button::new("newer").ghost().small().icon(IconName::ChevronDown).tooltip("Newer (Shift+Enter)").on_click(
+                cx.listener(|this, _, _, _| this.send(ToTab::FindStep { older: false })),
+            ))
+            .child(Button::new("close-find").ghost().small().icon(IconName::Close).tooltip("Close (Esc)").on_click(
+                cx.listener(|this, _, window, cx| this.find_close(&FindClose, window, cx)),
+            ))
+    }
+
+    fn render_question(&self, asking: &Asking, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let card = div()
+            .key_context("Question")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(px(460.))
+            .max_w_full()
+            .p_5()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().popover_foreground)
+            .shadow_lg()
+            .occlude();
+        let heading = |text: String| div().text_lg().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(text);
+        let buttons = |ok: &'static str| {
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .child(Button::new("cancel").label("Cancel").on_click(
+                    cx.listener(|this, _, window, cx| this.answer(false, window, cx)),
+                ))
+                .child(Button::new("ok").primary().label(ok).on_click(
+                    cx.listener(|this, _, window, cx| this.answer(true, window, cx)),
+                ))
+        };
+        let card = match asking {
+            Asking::HostKey { host, kind, fingerprint, .. } => card
+                .child(heading("First connection to this server".into()))
+                .child(format!(
+                    "SshTabs has not connected to {host} before, so it cannot tell whether this is really that server. If you can, compare this fingerprint with the one the server's owner gave you."
+                ))
+                .child(
+                    div()
+                        .p_2()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().muted)
+                        .font_family("Consolas")
+                        .text_sm()
+                        .child(kind.clone())
+                        .child(fingerprint.clone()),
+                )
+                .child(buttons("Trust and connect")),
+            Asking::Prompts { title, from_server, prompts, .. } => card
+                .child(heading(title.clone()))
+                .when_some(from_server.clone().filter(|t| !t.is_empty()), |card, text| {
+                    card.child(
+                        div()
+                            .pl_2()
+                            .border_l_2()
+                            .border_color(cx.theme().border)
+                            .child(div().text_sm().text_color(muted).child("The server says:"))
+                            .children(text.lines().map(|l| div().child(l.to_owned()))),
+                    )
+                })
+                .children(prompts.iter().map(|(text, input)| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().child(match from_server {
+                            Some(_) => format!("Server asks: {text}"),
+                            None => text.clone(),
+                        }))
+                        .child(Input::new(input).mask_toggle())
+                }))
+                .child(buttons("Continue")),
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(cx.theme().overlay)
+            .occlude()
+            .child(card)
+    }
+
+    fn render_bar(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().secondary)
+            .text_color(cx.theme().secondary_foreground)
+            .text_sm();
+        if self.save_offer.is_some() {
+            return Some(
+                bar.child(div().flex_1().min_w_0().child("Save this password, so next time you are logged in automatically?"))
+                    .child(Button::new("save").small().primary().label("Save").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.save_password(cx);
+                            this.focus.focus(window, cx);
+                        }),
+                    ))
+                    .child(Button::new("dismiss").small().label("Not now").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.save_offer = None;
+                            this.focus.focus(window, cx);
+                            cx.notify();
+                        },
+                    )))
+                    .into_any_element(),
+            );
+        }
+        let Status::Closed(end) = &self.status else { return None };
+        let reconnect = Button::new("reconnect").small().primary().label("Reconnect (Enter)").on_click(
+            cx.listener(|this, _, window, cx| {
+                this.connect(cx);
+                this.focus.focus(window, cx);
+            }),
+        );
+        let text = div().flex_1().min_w_0().flex().flex_col().gap_1();
+        let danger = cx.theme().danger;
+        Some(
+            match &end.kind {
+                EndKind::HostKeyChanged { old, new, .. } => bar
+                    .border_color(danger)
+                    .child(
+                        text.child(
+                            div().text_color(danger).font_weight(gpui_kit::FontWeight::BOLD).child(end.message.clone()),
+                        )
+                        .children(old.iter().map(|k| div().font_family("Consolas").child(format!("Expected {k}"))))
+                        .child(div().font_family("Consolas").child(format!("Received {new}")))
+                        .child("Only continue if you know why it changed, for example after reinstalling the server."),
+                    )
+                    .child(Button::new("forget").small().danger().label("Remove the old key").on_click(
+                        cx.listener(|this, _, _, cx| this.forget_key(cx)),
+                    ))
+                    .child(reconnect),
+                EndKind::Normal => bar.child(text.child(end.message.clone())).child(reconnect),
+                EndKind::NoPostQuantum => bar
+                    .child(text.child(div().text_color(danger).child(end.message.clone())))
+                    .child(Button::new("allow").small().label("Allow normal encryption for this server").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.allow_classical(cx);
+                            this.focus.focus(window, cx);
+                        }),
+                    ))
+                    .child(reconnect),
+                _ => bar
+                    .child(text.child(div().text_color(danger).child(end.message.clone())))
+                    .child(reconnect),
+            }
+            .into_any_element(),
+        )
+    }
+
+    /// Switches this server from Require to Prefer and connects again.
+    fn allow_classical(&mut self, cx: &mut Context<Self>) {
+        let id = self.server.id.clone();
+        self.server.post_quantum = Some(PqMode::Prefer);
+        let result = Shared::change(cx, |store| {
+            if let Some(s) = store.servers.iter_mut().find(|s| s.id == id) {
+                s.post_quantum = Some(PqMode::Prefer);
+            }
+        });
+        match result {
+            Ok(()) => self.connect(cx),
+            Err(e) => crate::alert(&e, cx),
+        }
+    }
+
+    /// Removes the key on record, after which connecting asks about the new one.
+    fn forget_key(&mut self, cx: &mut Context<Self>) {
+        let Status::Closed(End { kind: EndKind::HostKeyChanged { host, port, .. }, .. }) = &self.status else {
+            return;
+        };
+        match KnownHosts::default_path().remove(host, *port) {
+            Ok(_) => self.connect(cx),
+            Err(e) => crate::alert(&format!("The old key could not be removed: {e}."), cx),
+        }
+    }
+}
+
+/// The track and thumb, when there is history to scroll.
+fn scrollbar(frame: &Frame, outer: Bounds<Pixels>) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+    let p = frame.position;
+    if p.total <= p.shown || p.total == 0 {
+        return None;
+    }
+    let track = Bounds::new(
+        point(outer.right() - SCROLLBAR, outer.top()),
+        size(SCROLLBAR, outer.size.height),
+    );
+    let h = track.size.height;
+    let thumb = (h * (p.shown as f32 / p.total as f32)).max(px(24.));
+    let room = (p.total - p.shown) as f32;
+    let y = (h - thumb) * (p.top as f32 / room).clamp(0., 1.);
+    Some((
+        track,
+        Bounds::new(point(track.left() + px(2.), track.top() + y), size(SCROLLBAR - px(4.), thumb)),
+    ))
+}
+
+impl Render for TabView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (measure, draw, menu) = (cx.entity(), cx.entity(), cx.entity());
+        let open = self.is_open();
+        let background = self
+            .frame
+            .as_ref()
+            .map_or_else(|| theme_for(cx, &self.server).background, |f| f.bg);
+        let terminal = div()
+            .id("terminal")
+            .key_context("Terminal")
+            .track_focus(&self.focus)
+            .size_full()
+            .cursor_text()
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::find))
+            .on_key_down(cx.listener(Self::key_down))
+            .on_any_mouse_down(cx.listener(Self::mouse_down))
+            .on_scroll(cx.listener(Self::wheel))
+            .child(
+                canvas(
+                    move |area, window, cx| measure.update(cx, |this, cx| this.fit(area, window, cx)),
+                    move |area, (), window, cx| {
+                        let focus = draw.read(cx).focus.clone();
+                        window.handle_input(&focus, ElementInputHandler::new(area, draw.clone()), cx);
+                        // On the window, so a drag keeps working outside the terminal.
+                        let (moved, up) = (draw.clone(), draw.clone());
+                        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                            if phase.bubble() {
+                                moved.update(cx, |this, _| this.mouse_moved(e, window));
+                            }
+                        });
+                        window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                            if phase.capture() {
+                                up.update(cx, |this, _| this.mouse_up(e, window));
+                            }
+                        });
+                        draw.update(cx, |this, cx| this.paint(area, window, cx));
+                    },
+                )
+                .size_full(),
+            )
+            .context_menu(move |m, window, cx| {
+                let this = menu.read(cx);
+                if this.program_has_mouse(window) {
+                    return m;
+                }
+                let has_text = this.frame.as_ref().is_some_and(|f| f.has_selection);
+                m.action_context(this.focus.clone())
+                    .item(PopupMenuItem::new("Copy").action(Box::new(Copy)).disabled(!has_text))
+                    .item(PopupMenuItem::new("Paste").action(Box::new(Paste)).disabled(!open))
+                    .separator()
+                    .item(PopupMenuItem::new("Find").action(Box::new(Find)))
+            });
+        let find = self.find.as_ref().map(|bar| self.render_find(bar, cx));
+        let question = self.asking.as_ref().map(|q| self.render_question(q, cx));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(hsla(background))
+            .child(div().relative().flex_1().min_h_0().child(terminal).children(find).children(question))
+            .children(self.render_bar(cx))
+    }
+}
+
+/// Typed text and input methods. The terminal has no text of its own to offer them.
+impl EntityInputHandler for TabView {
+    fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        Some(UTF16Selection { range: 0..0, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.composing.as_ref().map(|t| 0..t.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.composing = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        self.composing = None;
+        cx.notify();
+        if !text.is_empty() && self.is_open() {
+            self.send(ToTab::Text(text.to_owned()));
+        }
+    }
+
+    fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, _: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
+        self.composing = (!text.is_empty()).then(|| text.to_owned());
+        cx.notify();
+    }
+
+    /// Where the input method puts its list of choices.
+    fn bounds_for_range(&mut self, _: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        let cursor = self.frame.as_ref()?.cursor?;
+        let cell = self.painter.as_ref()?.cell;
+        Some(Bounds::new(
+            self.area.origin + point(cell.width * f32::from(cursor.col), cell.height * f32::from(cursor.row)),
+            cell,
+        ))
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+}

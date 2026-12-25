@@ -27,6 +27,8 @@ pub(crate) enum Ask {
     Password,
     Code,
     PasswordThenCode,
+    /// Offers questions but refuses without asking any.
+    Nothing,
 }
 
 #[derive(Clone)]
@@ -150,6 +152,9 @@ impl server::Handler for Peer {
             instructions: "Type your\x1b[31m passphrase".into(),
             prompts: vec![(Cow::Borrowed(text), false)].into(),
         };
+        if self.setup.ask == Ask::Nothing {
+            return Ok(Auth::reject());
+        }
         let first = if self.setup.ask == Ask::Code { "One-time code: " } else { "Password: " };
         let Some(answers) = response else {
             self.step = 0;
@@ -414,6 +419,19 @@ net_test!(saved_password_is_never_sent_twice, {
     let c = tab.connected().await;
     assert_eq!(*c.typed_password.unwrap().reveal().unwrap(), PASSWORD);
     assert_eq!(server.seen(), ["old", PASSWORD]);
+});
+
+net_test!(questions_that_never_come_fall_back_to_password, {
+    let server = TestServer::start(Setup {
+        methods: vec![MethodKind::KeyboardInteractive, MethodKind::Password],
+        ask: Ask::Nothing,
+        ..Default::default()
+    })
+    .await;
+    let mut tab = Tab::open(&server, |o| o.password = None);
+    assert_eq!(tab.answer("wrong").await, "Password for me|Password");
+    assert_eq!(tab.answer(PASSWORD).await, "Wrong password. Try again|Password");
+    tab.connected().await;
 });
 
 net_test!(server_text_is_kept_apart_from_the_apps_own, {

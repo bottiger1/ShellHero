@@ -135,9 +135,19 @@ pub(super) async fn log_in(handle: &mut Handle<Client>, login: Login, events: &E
         }
     }
 
-    for attempt in 0..TRIES {
-        let next = if methods.contains(&MethodKind::KeyboardInteractive) {
-            questions(handle, &user, &mut saved, &mut typed, events).await?
+    // Some servers offer questions but refuse without asking any. Asking for the password
+    // is what is left then.
+    let mut no_questions = false;
+    let mut attempt = 0;
+    while attempt < TRIES {
+        let next = if methods.contains(&MethodKind::KeyboardInteractive) && !no_questions {
+            let (next, asked) = questions(handle, &user, &mut saved, &mut typed, events).await?;
+            if !asked && let Some(remaining) = next {
+                no_questions = true;
+                methods = remaining;
+                continue;
+            }
+            next
         } else if methods.contains(&MethodKind::Password) {
             let title = if attempt == 0 { format!("Password for {user}") } else { "Wrong password. Try again".into() };
             let password = ask_hidden(events, &title, "Password").await?;
@@ -153,6 +163,7 @@ pub(super) async fn log_in(handle: &mut Handle<Client>, login: Login, events: &E
             None => return Ok(typed),
             Some(remaining) => {
                 typed.password = None;
+                attempt += 1;
                 methods = remaining;
             }
         }
@@ -161,21 +172,23 @@ pub(super) async fn log_in(handle: &mut Handle<Client>, login: Login, events: &E
     Err(End::error(format!("Login failed. The server accepts: {}.", clean(&ways.join(", ")))))
 }
 
-/// Shows the server's own questions. `None` means logged in.
+/// Shows the server's own questions. `None` means logged in. Also says whether there were any.
 async fn questions(
     handle: &mut Handle<Client>,
     user: &str,
     saved: &mut Option<Zeroizing<String>>,
     typed: &mut Typed,
     events: &Events,
-) -> Result<Option<MethodSet>, End> {
+) -> Result<(Option<MethodSet>, bool), End> {
+    let mut asked = false;
     let mut reply = handle.authenticate_keyboard_interactive_start(user, None).await?;
     loop {
         let (name, instructions, prompts) = match reply {
-            Reply::Success => return Ok(None),
-            Reply::Failure { remaining_methods, .. } => return Ok(Some(remaining_methods)),
+            Reply::Success => return Ok((None, asked)),
+            Reply::Failure { remaining_methods, .. } => return Ok((Some(remaining_methods), asked)),
             Reply::InfoRequest { name, instructions, prompts } => (name, instructions, prompts),
         };
+        asked |= !prompts.is_empty();
         // A single hidden question is almost always the password. Anything else might be a
         // two-factor code, so the saved password must not be sent.
         let single_hidden = prompts.len() == 1 && !prompts[0].echo;

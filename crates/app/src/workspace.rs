@@ -1,0 +1,724 @@
+//! The main window: saved servers, tabs and the status line.
+
+use std::collections::HashSet;
+
+use gpui_kit::{
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, NoAction, Render, SharedString,
+    Subscription, Window, actions,
+    assets::IconName as Lucide,
+    component::{
+        ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
+        list::ListItem,
+        menu::{PopupMenu, PopupMenuItem},
+        resizable::{h_resizable, resizable_panel},
+        tab::{Tab, TabBar},
+        tree::{TreeEvent, TreeItem, TreeState, tree},
+    },
+    div, prelude::*, px,
+};
+use sshtabs_core::store::{Server, clean_folder, new_id, parse_address};
+
+use crate::{
+    dialogs,
+    shared::Shared,
+    tab::{self, Status, TabEvent, TabView},
+    tunnels,
+};
+
+actions!(
+    sshtabs,
+    [QuickConnect, CloseTab, NextTab, PreviousTab, Bigger, Smaller, NormalSize, ToggleSidebar]
+);
+
+pub fn init(cx: &mut App) {
+    let terminal = Some("Terminal");
+    cx.bind_keys([
+        // The component library uses these keys itself; in a terminal they go to the server.
+        KeyBinding::new("tab", NoAction, terminal),
+        KeyBinding::new("shift-tab", NoAction, terminal),
+        KeyBinding::new("shift-f10", NoAction, terminal),
+        KeyBinding::new("ctrl-shift-c", tab::Copy, terminal),
+        KeyBinding::new("ctrl-shift-v", tab::Paste, terminal),
+        KeyBinding::new("ctrl-shift-f", tab::Find, None),
+        KeyBinding::new("escape", tab::FindClose, Some("FindBar")),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new("ctrl-shift-t", QuickConnect, None),
+        KeyBinding::new("ctrl-shift-w", CloseTab, None),
+        KeyBinding::new("ctrl-=", Bigger, None),
+        KeyBinding::new("ctrl-+", Bigger, None),
+        KeyBinding::new("ctrl--", Smaller, None),
+        KeyBinding::new("ctrl-0", NormalSize, None),
+    ]);
+}
+
+struct OpenTab {
+    view: Entity<TabView>,
+    _events: Subscription,
+}
+
+pub struct Workspace {
+    tabs: Vec<OpenTab>,
+    active: usize,
+    show_tunnels: bool,
+    search: Entity<InputState>,
+    tree: Entity<TreeState>,
+    closed_folders: HashSet<SharedString>,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+/// What a row of the tree stands for.
+#[derive(Clone, PartialEq)]
+enum Row {
+    Folder(String),
+    Server(String),
+}
+
+impl Row {
+    fn from_id(id: &str) -> Self {
+        match id.split_at(2) {
+            ("f:", path) => Row::Folder(path.into()),
+            (_, id) => Row::Server(id.into()),
+        }
+    }
+}
+
+/// Builds the tree. With a search, only matching servers and their folders, all open.
+fn tree_items(
+    folders: &[String],
+    servers: &[Server],
+    search: &str,
+    closed: &HashSet<SharedString>,
+) -> Vec<TreeItem> {
+    let search = search.trim().to_lowercase();
+    let matches = |s: &Server| {
+        search.is_empty()
+            || [&s.name, &s.host, &s.folder, &s.username].iter().any(|t| t.to_lowercase().contains(&search))
+    };
+    fn level(
+        parent: &str,
+        folders: &[String],
+        servers: &[&Server],
+        searching: bool,
+        closed: &HashSet<SharedString>,
+    ) -> Vec<TreeItem> {
+        let mut items = Vec::new();
+        for path in folders {
+            let (up, name) = path.rsplit_once('/').unwrap_or(("", path));
+            if up != parent {
+                continue;
+            }
+            let children = level(path, folders, servers, searching, closed);
+            if searching && children.is_empty() {
+                continue;
+            }
+            let id = SharedString::from(format!("f:{path}"));
+            let open = searching || !closed.contains(&id);
+            items.push(TreeItem::new(id, name.to_owned()).folder(true).expanded(open).children(children));
+        }
+        let mut here: Vec<_> = servers.iter().filter(|s| clean_folder(&s.folder) == parent).collect();
+        here.sort_by_key(|s| label(s).to_lowercase());
+        items.extend(here.iter().map(|s| TreeItem::new(format!("s:{}", s.id), label(s))));
+        items
+    }
+    let servers: Vec<_> = servers.iter().filter(|s| matches(s)).collect();
+    level("", folders, &servers, !search.is_empty(), closed)
+}
+
+fn label(s: &Server) -> String {
+    if s.name.is_empty() { s.host.clone() } else { s.name.clone() }
+}
+
+fn save(cx: &mut App, f: impl FnOnce(&mut sshtabs_core::store::Store)) {
+    if let Err(e) = Shared::change(cx, f) {
+        crate::alert(&e, cx);
+    }
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let tree = cx.new(|cx| TreeState::new(cx));
+        let subscriptions = vec![
+            cx.subscribe(&search, |this, _, e: &InputEvent, cx| {
+                if let InputEvent::Change = e {
+                    this.fill_tree(cx);
+                }
+            }),
+            cx.subscribe(&tree, |this, _, e: &TreeEvent, cx| {
+                // While searching every folder is open, which says nothing about later.
+                if this.search.read(cx).value().is_empty() {
+                    match e {
+                        TreeEvent::Expanded(id) => this.closed_folders.remove(id),
+                        TreeEvent::Collapsed(id) => this.closed_folders.insert(id.clone()),
+                    };
+                }
+            }),
+            cx.observe_global::<Shared>(|this, cx| {
+                this.fill_tree(cx);
+                cx.notify();
+            }),
+        ];
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let open = this
+                .read_with(cx, |this, cx| this.tabs.iter().filter(|t| t.view.read(cx).is_open()).count())
+                .unwrap_or(0);
+            if open == 0 {
+                return true;
+            }
+            let text = if open == 1 {
+                "One tab is connected. Closing the window disconnects it.".to_string()
+            } else {
+                format!("{open} tabs are connected. Closing the window disconnects them.")
+            };
+            if !window.has_active_dialog(cx) {
+                dialogs::confirm("Close SshTabs?", text, "Close", window, cx, |window, _| window.remove_window());
+            }
+            false
+        });
+        let mut this = Self {
+            tabs: Vec::new(),
+            active: 0,
+            show_tunnels: false,
+            search,
+            tree,
+            closed_folders: HashSet::new(),
+            focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
+        this.fill_tree(cx);
+        this
+    }
+
+    fn fill_tree(&mut self, cx: &mut Context<Self>) {
+        let store = &Shared::get(cx).store;
+        let search = self.search.read(cx).value();
+        let items = tree_items(&store.all_folders(), &store.servers, &search, &self.closed_folders);
+        self.tree.update(cx, |tree, cx| tree.set_items(items, cx));
+    }
+
+    pub fn active(&self) -> Option<&Entity<TabView>> {
+        self.tabs.get(self.active).map(|t| &t.view)
+    }
+
+    pub fn open(&mut self, server: Server, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| TabView::new(server, window, cx));
+        let events = cx.subscribe(&view, |_, _, _: &TabEvent, cx| cx.notify());
+        self.tabs.push(OpenTab { view, _events: events });
+        self.select(self.tabs.len() - 1, window, cx);
+    }
+
+    fn open_saved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(server) = Shared::get(cx).store.server(id).cloned() {
+            self.open(server, window, cx);
+        }
+    }
+
+    fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = index.min(self.tabs.len().saturating_sub(1));
+        match self.active() {
+            Some(view) => {
+                window.set_window_title(&format!("{} - SshTabs", view.read(cx).title()));
+                view.update(cx, |view, cx| view.take_focus(window, cx));
+            }
+            None => {
+                window.set_window_title("SshTabs");
+                self.focus.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.is_empty() {
+            let next = (self.active as isize + by).rem_euclid(self.tabs.len() as isize);
+            self.select(next as usize, window, cx);
+        }
+    }
+
+    /// Closes a tab, asking first when it is connected.
+    fn close(&mut self, view: &Entity<TabView>, window: &mut Window, cx: &mut Context<Self>) {
+        if !view.read(cx).is_open() {
+            return self.close_now(view, window, cx);
+        }
+        let (this, view) = (cx.entity(), view.clone());
+        let name = view.read(cx).title();
+        dialogs::confirm(
+            format!("Close {name}?"),
+            "This tab is connected. Closing it ends the session and its tunnels.",
+            "Close",
+            window,
+            cx,
+            move |window, cx| this.update(cx, |this, cx| this.close_now(&view, window, cx)),
+        );
+    }
+
+    fn close_now(&mut self, view: &Entity<TabView>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.tabs.iter().position(|t| t.view == *view) else { return };
+        self.tabs.remove(i);
+        let active = if i < self.active { self.active - 1 } else { self.active };
+        self.select(active, window, cx);
+    }
+
+    fn move_tab(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if from < self.tabs.len() && to < self.tabs.len() {
+            let tab = self.tabs.remove(from);
+            self.tabs.insert(to, tab);
+            self.select(to, window, cx);
+        }
+    }
+
+    fn quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity();
+        dialogs::ask_text(
+            "Quick connect",
+            "Connect",
+            "user@host:port",
+            "",
+            window,
+            cx,
+            move |text, window, cx| {
+                let server = parse_address(text)?;
+                window.close_dialog(cx);
+                this.update(cx, |this, cx| this.open(server, window, cx));
+                Ok(())
+            },
+        );
+    }
+
+    fn zoom(&mut self, by: f32, cx: &mut Context<Self>) {
+        cx.update_global::<Shared, _>(|shared, _| {
+            shared.zoom = if by == 0. { 0. } else { shared.font_size() + by - shared.store.settings.font_size };
+        });
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        save(cx, |store| store.settings.sidebar_hidden ^= true);
+    }
+
+    // --- Drawing
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let hidden = Shared::settings(cx).sidebar_hidden;
+        let this = cx.entity();
+        let bar = TabBar::new("tabs")
+            .selected_index(self.active)
+            .max_width(px(220.))
+            .menu(true)
+            .prefix(
+                div().px_1().child(
+                    Button::new("sidebar")
+                        .ghost()
+                        .small()
+                        .icon(if hidden { IconName::PanelLeftOpen } else { IconName::PanelLeftClose })
+                        .tooltip(if hidden { "Show servers" } else { "Hide servers" })
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                ),
+            )
+            .suffix(
+                div().px_1().child(
+                    Button::new("quick")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Plus)
+                        .tooltip("Quick connect (Ctrl+Shift+T)")
+                        .on_click(cx.listener(|this, _, window, cx| this.quick_connect(window, cx))),
+                ),
+            )
+            .on_click(cx.listener(|this, i: &usize, window, cx| this.select(*i, window, cx)))
+            .on_reorder({
+                let this = this.clone();
+                move |from, to, window, cx| this.update(cx, |this, cx| this.move_tab(from, to, window, cx))
+            })
+            .context_menu(move |i, menu, _, cx| tab_menu(&this, i, menu, cx));
+        bar.children(self.tabs.iter().enumerate().map(|(i, t)| {
+            let view = t.view.read(cx);
+            let theme = cx.theme();
+            let color = match &view.status {
+                Status::Connecting => theme.warning,
+                Status::Connected { .. } => theme.success,
+                Status::Closed(_) => theme.muted_foreground,
+            };
+            let (close, middle) = (t.view.clone(), t.view.clone());
+            let (this, that) = (cx.entity(), cx.entity());
+            Tab::new()
+                .label(view.title())
+                .prefix(div().ml_2().size_2().rounded_full().bg(color))
+                .suffix(
+                    div().mr_1().child(
+                        Button::new(("close-tab", i)).ghost().xsmall().icon(IconName::Close).tooltip("Close").on_click(
+                            move |_, window, cx| {
+                                cx.stop_propagation();
+                                this.update(cx, |this, cx| this.close(&close, window, cx));
+                            },
+                        ),
+                    ),
+                )
+                .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                    that.update(cx, |this, cx| this.close(&middle, window, cx));
+                })
+        }))
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (this, menu) = (cx.entity(), cx.entity());
+        let empty = Shared::get(cx).store.servers.is_empty();
+        let servers = tree(&self.tree, move |i, entry, _, _, cx| {
+            let item = entry.item();
+            let folder = item.is_folder();
+            let icon = match (folder, entry.is_expanded()) {
+                (true, true) => Lucide::FolderOpen,
+                (true, false) => Lucide::Folder,
+                _ => Lucide::Server,
+            };
+            let (this, id) = (this.clone(), item.id.clone());
+            ListItem::new(i).py_0p5().child(
+                div()
+                    .id(("row", i))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl(px(14. * entry.depth() as f32))
+                    .text_sm()
+                    .child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
+                    .child(div().truncate().child(item.label.clone()))
+                    .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+                        if e.click_count == 2
+                            && let Row::Server(id) = Row::from_id(&id)
+                        {
+                            this.update(cx, |this, cx| this.open_saved(&id, window, cx));
+                        }
+                    }),
+            )
+        })
+        .context_menu(move |_, entry, m, window, cx| row_menu(&menu, Row::from_id(&entry.item().id), m, window, cx));
+        let button = |id: &'static str, icon: Lucide, label: &'static str| {
+            Button::new(id).ghost().small().icon(icon).label(label)
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
+            .child(div().p_2().child(Input::new(&self.search).small().prefix(IconName::Search).cleanable(true)))
+            .child(
+                div()
+                    .id("servers")
+                    .flex_1()
+                    .min_h_0()
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        let row = this.tree.read(cx).selected_item().map(|i| Row::from_id(&i.id));
+                        if e.keystroke.key == "enter" && let Some(Row::Server(id)) = row {
+                            this.open_saved(&id, window, cx);
+                        }
+                    }))
+                    .child(if empty {
+                        div()
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(dialogs::hint("No saved servers yet.", cx))
+                            .child(Button::new("import-first").small().label("Import from putty-nd").on_click(
+                                |_, window, cx| dialogs::import::open(window, cx),
+                            ))
+                            .into_any_element()
+                    } else {
+                        servers.into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .p_1()
+                    .flex()
+                    .flex_wrap()
+                    .border_t_1()
+                    .border_color(cx.theme().sidebar_border)
+                    .child(button("add", Lucide::Plus, "Server").on_click(|_, window, cx| {
+                        dialogs::server::edit(Server::default(), true, window, cx);
+                    }))
+                    .child(button("keys", Lucide::KeyRound, "Keys").on_click(|_, window, cx| {
+                        dialogs::keys::open(window, cx);
+                    }))
+                    .child(button("settings", Lucide::Settings, "Settings").on_click(|_, window, cx| {
+                        dialogs::settings::open(window, cx);
+                    })),
+            )
+    }
+
+    fn render_status(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let view = self.active()?.read(cx);
+        let theme = cx.theme();
+        let (icon, color, text) = match &view.status {
+            Status::Connecting => (None, theme.muted_foreground, "Connecting...".to_string()),
+            Status::Connected { kex, post_quantum: true } => {
+                (Some(Lucide::ShieldCheck), theme.success, format!("Connected with post-quantum encryption ({kex})"))
+            }
+            Status::Connected { kex, .. } => {
+                (Some(Lucide::Lock), theme.muted_foreground, format!("Connected, not post-quantum ({kex})"))
+            }
+            Status::Closed(_) => (None, theme.muted_foreground, "Not connected".to_string()),
+        };
+        let tunnels = tunnels::summary(&view.tunnels).unwrap_or_else(|| "Tunnels".into());
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .h(px(26.))
+                .px_3()
+                .border_t_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .children(icon.map(|i| Icon::new(i).xsmall().text_color(color)))
+                .child(div().flex_1().truncate().child(text))
+                .child(
+                    Button::new("tunnels").ghost().xsmall().label(tunnels).selected(self.show_tunnels).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.show_tunnels ^= true;
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        )
+    }
+}
+
+fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> PopupMenu {
+    let Some(view) = this.read(cx).tabs.get(i).map(|t| t.view.clone()) else { return menu };
+    let tab = view.read(cx);
+    let saved = Shared::get(cx).store.server(&tab.server.id).is_some();
+    let (open, server) = (tab.is_open(), tab.server.clone());
+    let (rename, again, close, copy) = (view.clone(), view.clone(), view, this.clone());
+    let this = this.clone();
+    menu.item(PopupMenuItem::new("Reconnect").disabled(open).on_click(move |_, _, cx| {
+        again.update(cx, |view, cx| view.connect(cx));
+    }))
+    .item(PopupMenuItem::new("Duplicate").on_click({
+        let server = server.clone();
+        move |_, window, cx| copy.update(cx, |this, cx| this.open(server.clone(), window, cx))
+    }))
+    .item(PopupMenuItem::new("Rename...").on_click(move |_, window, cx| {
+        let (view, title) = (rename.clone(), rename.read(cx).title());
+        dialogs::ask_text("Rename tab", "Rename", "Name", &title, window, cx, move |name, window, cx| {
+            window.close_dialog(cx);
+            view.update(cx, |view, cx| view.rename(name.trim(), cx));
+            Ok(())
+        });
+    }))
+    .item(
+        PopupMenuItem::new(if saved { "Edit server..." } else { "Save server..." })
+            .on_click(move |_, window, cx| dialogs::server::edit(server.clone(), !saved, window, cx)),
+    )
+    .separator()
+    .item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
+        this.update(cx, |this, cx| this.close(&close, window, cx));
+    }))
+}
+
+fn row_menu(
+    this: &Entity<Workspace>,
+    row: Row,
+    menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    match row {
+        Row::Server(id) => {
+            let Some(server) = Shared::get(cx).store.server(&id).cloned() else { return menu };
+            let folders = Shared::get(cx).store.all_folders();
+            let (this, open) = (this.clone(), id.clone());
+            let (edit, copy, name) = (server.clone(), server.clone(), label(&server));
+            menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
+                this.update(cx, |this, cx| this.open_saved(&open, window, cx));
+            }))
+            .separator()
+            .item(PopupMenuItem::new("Edit...").on_click(move |_, window, cx| {
+                dialogs::server::edit(edit.clone(), false, window, cx);
+            }))
+            .item(PopupMenuItem::new("Duplicate...").on_click(move |_, window, cx| {
+                let copy = Server { id: new_id(), name: format!("{} copy", label(&copy)), ..copy.clone() };
+                dialogs::server::edit(copy, true, window, cx);
+            }))
+            .submenu("Move to", window, cx, {
+                let id = id.clone();
+                move |menu, _, _| {
+                    let top = [String::new()];
+                    top.iter().chain(&folders).fold(menu, |menu, folder| {
+                        let (id, to) = (id.clone(), folder.clone());
+                        let name = if folder.is_empty() { "(top level)" } else { folder };
+                        menu.item(
+                            PopupMenuItem::new(name.to_owned())
+                                .checked(clean_folder(&server.folder) == *folder)
+                                .on_click(move |_, _, cx| {
+                                    save(cx, |store| {
+                                        if let Some(s) = store.servers.iter_mut().find(|s| s.id == id) {
+                                            s.folder = to.clone();
+                                        }
+                                    });
+                                }),
+                        )
+                    })
+                }
+            })
+            .separator()
+            .item(PopupMenuItem::new("Delete...").danger().on_click(move |_, window, cx| {
+                let id = id.clone();
+                dialogs::confirm(
+                    format!("Delete {name}?"),
+                    "This removes the saved server with its password and tunnels. Open tabs stay open.",
+                    "Delete",
+                    window,
+                    cx,
+                    move |_, cx| save(cx, |store| store.servers.retain(|s| s.id != id)),
+                );
+            }))
+        }
+        Row::Folder(path) => {
+            let (inside, new, rename, delete) = (path.clone(), path.clone(), path.clone(), path);
+            menu.item(PopupMenuItem::new("New server here...").on_click(move |_, window, cx| {
+                let server = Server { folder: inside.clone(), ..Default::default() };
+                dialogs::server::edit(server, true, window, cx);
+            }))
+            .item(PopupMenuItem::new("New folder here...").on_click(move |_, window, cx| {
+                new_folder(&new, window, cx);
+            }))
+            .item(PopupMenuItem::new("Rename or move...").on_click(move |_, window, cx| {
+                let from = rename.clone();
+                dialogs::ask_text("Rename folder", "Rename", "Folder/Subfolder", &rename, window, cx, move |to, window, cx| {
+                    if clean_folder(to).is_empty() {
+                        return Err("Type a name.".into());
+                    }
+                    window.close_dialog(cx);
+                    save(cx, |store| store.rename_folder(&from, to));
+                    Ok(())
+                });
+            }))
+            .separator()
+            .item(PopupMenuItem::new("Delete...").danger().on_click(move |_, window, cx| {
+                let path = delete.clone();
+                let text = match Shared::get(cx).store.servers_in(&path) {
+                    0 => "The folder has no servers in it.".to_string(),
+                    1 => "This also deletes the server in it.".to_string(),
+                    n => format!("This also deletes the {n} servers in it."),
+                };
+                dialogs::confirm(format!("Delete {path}?"), text, "Delete", window, cx, move |_, cx| {
+                    save(cx, |store| store.delete_folder(&path));
+                });
+            }))
+        }
+    }
+}
+
+fn new_folder(parent: &str, window: &mut Window, cx: &mut App) {
+    let parent = parent.to_owned();
+    dialogs::ask_text("New folder", "Create", "Name", "", window, cx, move |name, window, cx| {
+        let name = clean_folder(name);
+        if name.is_empty() {
+            return Err("Type a name.".into());
+        }
+        window.close_dialog(cx);
+        let path = clean_folder(&format!("{parent}/{name}"));
+        save(cx, |store| {
+            if !store.all_folders().contains(&path) {
+                store.folders.push(path);
+            }
+        });
+        Ok(())
+    });
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hidden = Shared::settings(cx).sidebar_hidden;
+        let content = match self.active() {
+            Some(view) => div().flex_1().min_h_0().child(view.clone()),
+            None => div().flex_1().flex().flex_col().items_center().justify_center().gap_2().child(dialogs::hint(
+                "Double-click a server to connect, or press Ctrl+Shift+T for a quick connection.",
+                cx,
+            )),
+        };
+        let panel = self.active().filter(|_| self.show_tunnels).map(|view| tunnels::panel(view, cx));
+        let main = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.render_tabs(cx))
+            .child(content)
+            .children(panel)
+            .children(self.render_status(cx));
+        div()
+            .size_full()
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(cx.listener(|this, _: &QuickConnect, window, cx| this.quick_connect(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if let Some(view) = this.active().cloned() {
+                    this.close(&view, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.step(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTab, window, cx| this.step(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &Bigger, _, cx| this.zoom(1., cx)))
+            .on_action(cx.listener(|this, _: &Smaller, _, cx| this.zoom(-1., cx)))
+            .on_action(cx.listener(|this, _: &NormalSize, _, cx| this.zoom(0., cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .child(
+                h_resizable("window")
+                    .child(
+                        resizable_panel()
+                            .size(px(240.))
+                            .size_range(px(160.)..px(600.))
+                            .visible(!hidden)
+                            .child(self.render_sidebar(cx)),
+                    )
+                    .child(resizable_panel().child(main)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(name: &str, folder: &str) -> Server {
+        Server { id: name.into(), name: name.into(), folder: folder.into(), host: "h".into(), ..Default::default() }
+    }
+
+    fn show(items: &[TreeItem]) -> String {
+        items
+            .iter()
+            .map(|i| if i.is_folder() { format!("{}[{}]", i.label, show(&i.children)) } else { i.label.to_string() })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn tree() {
+        let folders = ["A".to_string(), "A/B".into(), "Empty".into()];
+        let servers = [server("two", "A/B"), server("One", "A"), server("top", "")];
+        let closed = HashSet::from(["f:A".into()]);
+        let all = tree_items(&folders, &servers, "", &closed);
+        assert_eq!(show(&all), "A[B[two] One] Empty[] top");
+        assert!(!all[0].is_expanded());
+        let found = tree_items(&folders, &servers, "TWO", &closed);
+        assert_eq!(show(&found), "A[B[two]]");
+        assert!(found[0].is_expanded());
+    }
+}

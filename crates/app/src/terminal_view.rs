@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 
 use gpui_kit::{
-    App, Bounds, Font, FontId, FontStyle, FontWeight, GlyphId, Hsla, Pixels, Point, Rgba,
-    SharedString, Size, TextRun, Window, fill, font, point, px, size,
+    App, BorderStyle, Bounds, Font, FontId, FontStyle, FontWeight, GlyphId, Hsla, Pixels, Point, Rgba,
+    SharedString, Size, TextRun, Window, fill, font, outline, point, px, size,
 };
-use sshtabs_core::term::{Frame, Rgb, Run};
+use sshtabs_core::term::{Frame, Rgb, Run, Shape};
 
 #[derive(Clone, Copy)]
 struct Glyph {
@@ -34,7 +34,7 @@ pub struct Painter {
     clusters: HashMap<(String, Style), Vec<Glyph>>,
 }
 
-fn hsla(c: Rgb) -> Hsla {
+pub fn hsla(c: Rgb) -> Hsla {
     Rgba {
         r: f32::from(c.0) / 255.,
         g: f32::from(c.1) / 255.,
@@ -115,7 +115,17 @@ impl Painter {
             .collect()
     }
 
-    pub fn paint(&mut self, frame: &Frame, area: Bounds<Pixels>, window: &mut Window, _: &mut App) {
+    /// `area` starts at the top left cell. `composing` is text an input method has not
+    /// finished, shown at the cursor.
+    pub fn paint(
+        &mut self,
+        frame: &Frame,
+        area: Bounds<Pixels>,
+        focused: bool,
+        composing: Option<&str>,
+        window: &mut Window,
+        _: &mut App,
+    ) {
         // The server chooses the characters, so do not remember them without end.
         if self.chars.len() > MAX_REMEMBERED {
             self.chars.clear();
@@ -151,17 +161,45 @@ impl Painter {
         });
         window.paint_layer(|window| {
             if let Some(c) = frame.cursor {
-                window.paint_quad(fill(block(c.col, usize::from(c.row), 1), hsla(c.color)));
+                let cell = block(c.col, usize::from(c.row), 1);
+                let line = self.line * 2.;
+                let bar = |origin, size| fill(Bounds::new(origin, size), hsla(c.color));
+                match c.shape {
+                    Shape::Block if focused => window.paint_quad(fill(cell, hsla(c.color))),
+                    // An empty box while typing goes elsewhere.
+                    Shape::Block => window.paint_quad(outline(cell, hsla(c.color), BorderStyle::Solid)),
+                    Shape::Bar => window.paint_quad(bar(cell.origin, size(line, cell.size.height))),
+                    Shape::Underline => window.paint_quad(bar(
+                        point(cell.origin.x, cell.bottom() - line),
+                        size(cell.size.width, line),
+                    )),
+                }
             }
         });
+        let under = frame.cursor.filter(|c| focused && c.shape == Shape::Block);
         window.paint_layer(|window| {
             for (y, row) in frame.rows.iter().enumerate() {
-                let cursor = frame.cursor.filter(|c| usize::from(c.row) == y).map(|c| c.col);
+                let cursor = under.filter(|c| usize::from(c.row) == y).map(|c| c.col);
                 for run in row.iter() {
                     self.paint_run(run, at(run.col, y), cursor, frame.bg, window);
                 }
             }
         });
+        if let (Some(text), Some(c)) = (composing, frame.cursor) {
+            let glyphs = self.shape(text, (false, false), window);
+            let from = at(c.col, usize::from(c.row));
+            let width = glyphs.last().map_or(px(0.), |g| g.x + cell.width * 2.);
+            window.paint_layer(|window| {
+                window.paint_quad(fill(Bounds::new(from, size(width, cell.height)), hsla(frame.bg)));
+                window.paint_quad(fill(
+                    Bounds::new(point(from.x, from.y + cell.height - self.line), size(width, self.line)),
+                    hsla(frame.fg),
+                ));
+            });
+            window.paint_layer(|window| {
+                draw(&glyphs, point(from.x, from.y + self.baseline), self.font_size, hsla(frame.fg), window);
+            });
+        }
     }
 
     fn paint_run(

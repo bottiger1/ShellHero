@@ -1,1 +1,22 @@
+pub mod dialogs;
+pub mod icons;
+pub mod platform;
+pub mod shared;
+pub mod tab;
 pub mod terminal_view;
+pub mod tunnels;
+pub mod workspace;
+
+use gpui_kit::{App, component::{WindowExt as _, notification::Notification}};
+
+/// Shows a problem in the active window.
+pub fn alert(text: &str, cx: &mut App) {
+    let text = text.to_owned();
+    cx.defer(move |cx| {
+        if let Some(window) = cx.active_window() {
+            let _ = window.update(cx, |_, window, cx| {
+                window.push_notification(Notification::error(text), cx);
+            });
+        }
+    });
+}

@@ -23,7 +23,7 @@ use russh::{
 use tokio::{
     io::{AsyncWriteExt, BufReader, copy, copy_buf, split},
     net::TcpStream,
-    sync::{mpsc, oneshot, watch},
+    sync::{OwnedSemaphorePermit, mpsc, oneshot, watch},
     task::JoinSet,
 };
 use zeroize::Zeroizing;
@@ -213,6 +213,8 @@ pub enum Event {
 #[derive(Debug)]
 pub enum Command {
     Input(Vec<u8>),
+    /// An automatic answer from the terminal. The permit is given back once it is sent.
+    Reply(Vec<u8>, OwnedSemaphorePermit),
     Resize { cols: u16, rows: u16 },
     StartTunnel(u64),
     StopTunnel(u64),
@@ -634,10 +636,10 @@ async fn session(
 
     // Typing gets its own task: a server that stops reading must not block anything else.
     let writer = Arc::new(writer);
-    let (input, mut typed_input) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (input, mut typed_input) = mpsc::unbounded_channel::<(Vec<u8>, Option<OwnedSemaphorePermit>)>();
     let sender = writer.clone();
     background.spawn(async move {
-        while let Some(data) = typed_input.recv().await {
+        while let Some((data, _permit)) = typed_input.recv().await {
             for piece in data.chunks(16 * 1024) {
                 if sender.data_bytes(piece.to_vec()).await.is_err() {
                     return;
@@ -677,7 +679,11 @@ async fn session(
         };
         match command {
             Command::Input(data) => {
-                let _ = input.send(data);
+                let _ = input.send((data, None));
+                continue;
+            }
+            Command::Reply(data, permit) => {
+                let _ = input.send((data, Some(permit)));
                 continue;
             }
             Command::Resize { cols, rows } => {

@@ -3,11 +3,14 @@
 //! The window sends [`ToTab`] messages and gets [`FromTab`] back. Frames are only built when
 //! the window has asked for one with [`ToTab::Draw`], so a hidden or slow window costs nothing.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use tokio::{
     runtime::Handle,
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::{
+        Semaphore,
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    },
     time::{Instant, sleep_until},
 };
 
@@ -56,8 +59,9 @@ pub enum FromTab {
 /// How long a program may hold back drawing while it updates the screen.
 const LONGEST_HOLD: Duration = Duration::from_millis(150);
 const AUTOSCROLL_STEP: Duration = Duration::from_millis(30);
-/// Sent in pieces, so a big paste leaves room for other traffic.
-const PIECE: usize = 16 * 1024;
+/// How many bytes of automatic answers may wait to be sent. A server that keeps asking but
+/// never reads would otherwise fill the memory.
+const REPLY_ROOM: usize = 64 * 1024;
 
 /// Undoes what a program that was cut off may have left: mouse reporting, special keys,
 /// bracketed paste, a hidden cursor and held drawing.
@@ -72,20 +76,7 @@ pub fn start(
     let (to, inbox) = unbounded_channel();
     let (out, from) = unbounded_channel();
     std::thread::Builder::new().name("tab".into()).spawn(move || {
-        let worker = Term::new(80, 24, scrollback).and_then(|mut term| {
-            term.set_theme(&theme)?;
-            Ok(Worker {
-                term,
-                size: (80, 24),
-                out: out.clone(),
-                session: None,
-                dirty: true,
-                wanted: false,
-                held_since: None,
-                autoscroll: None,
-            })
-        });
-        match worker {
+        match Worker::new(scrollback, &theme, out.clone()) {
             Ok(worker) => runtime.clone().block_on(worker.run(runtime, inbox)),
             Err(e) => {
                 let end = End { kind: EndKind::Error, message: format!("The terminal could not start: {e}.") };
@@ -99,6 +90,13 @@ pub fn start(
 struct Session {
     commands: UnboundedSender<Command>,
     events: tokio::sync::mpsc::Receiver<Event>,
+    reply_room: Arc<Semaphore>,
+}
+
+impl Session {
+    fn new(commands: UnboundedSender<Command>, events: tokio::sync::mpsc::Receiver<Event>) -> Self {
+        Self { commands, events, reply_room: Arc::new(Semaphore::new(REPLY_ROOM)) }
+    }
 }
 
 struct Worker {
@@ -115,6 +113,22 @@ struct Worker {
 }
 
 impl Worker {
+    fn new(scrollback: usize, theme: &Theme, out: UnboundedSender<FromTab>) -> anyhow::Result<Self> {
+        let size = (80, 24);
+        let mut term = Term::new(size.0, size.1, scrollback)?;
+        term.set_theme(theme)?;
+        Ok(Self {
+            term,
+            size,
+            out,
+            session: None,
+            dirty: true,
+            wanted: false,
+            held_since: None,
+            autoscroll: None,
+        })
+    }
+
     async fn run(mut self, runtime: Handle, mut inbox: UnboundedReceiver<ToTab>) {
         loop {
             let wake = [self.autoscroll, self.held_since.map(|t| t + LONGEST_HOLD)]
@@ -126,7 +140,9 @@ impl Worker {
                 biased;
                 message = inbox.recv() => match message {
                     Some(message) => {
-                        if let Err(e) = self.handle(message, &runtime) {
+                        let result = self.handle(message, &runtime);
+                        self.send_typed();
+                        if let Err(e) = result {
                             // A failed key or click is not worth losing the tab for.
                             self.note(&format!("Terminal error: {e}"));
                         }
@@ -135,10 +151,10 @@ impl Worker {
                 },
                 event = async { self.session.as_mut().unwrap().events.recv().await }, if self.session.is_some() => {
                     self.session_event(event);
+                    self.send_replies();
                 }
                 () = async { sleep_until(wake.unwrap()).await }, if wake.is_some() => self.tick(),
             }
-            self.send_input();
             self.draw();
         }
         if let Some(s) = self.session.take() {
@@ -204,7 +220,7 @@ impl Worker {
                 prepare(&mut self.term);
                 (options.cols, options.rows) = self.size;
                 let (commands, events) = ssh::connect(*options, runtime);
-                self.session = Some(Session { commands, events });
+                self.session = Some(Session::new(commands, events));
             }
             ToTab::Session(command) => self.command(command),
         }
@@ -254,10 +270,24 @@ impl Worker {
         self.dirty = true;
     }
 
-    fn send_input(&mut self) {
+    /// Sends what the user typed or pasted. Never dropped.
+    fn send_typed(&mut self) {
         let data = self.term.take_replies();
-        for piece in data.chunks(PIECE) {
-            self.command(Command::Input(piece.to_vec()));
+        if !data.is_empty() {
+            self.command(Command::Input(data));
+        }
+    }
+
+    /// Sends the terminal's automatic answers to what the server just asked.
+    fn send_replies(&mut self) {
+        let data = self.term.take_replies();
+        if data.is_empty() {
+            return;
+        }
+        let Some(s) = &self.session else { return };
+        let bytes = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        if let Ok(permit) = s.reply_room.clone().try_acquire_many_owned(bytes) {
+            let _ = s.commands.send(Command::Reply(data, permit));
         }
     }
 
@@ -397,6 +427,31 @@ mod tests {
         let start = Instant::now();
         tab.shows("held").await;
         assert!(start.elapsed() >= LONGEST_HOLD);
+    }
+
+    #[test]
+    fn a_nagging_server_cannot_fill_the_memory() {
+        let (out, _from) = unbounded_channel();
+        let mut worker = Worker::new(100, &built_in()[0], out).unwrap();
+        let (commands, mut queue) = unbounded_channel();
+        let (_events, events) = tokio::sync::mpsc::channel(1);
+        worker.session = Some(Session::new(commands, events));
+        let nag = bytes::Bytes::from(b"\x1b[c".repeat(1000));
+        for _ in 0..200 {
+            worker.session_event(Some(Event::Output(nag.clone())));
+            worker.send_replies();
+        }
+        let mut waiting = Vec::new();
+        while let Ok(command) = queue.try_recv() {
+            waiting.push(command);
+        }
+        let size: usize = waiting.iter().map(|c| if let Command::Reply(d, _) = c { d.len() } else { 0 }).sum();
+        assert!(size > 0 && size <= REPLY_ROOM, "{size}");
+        // Once the server reads them, answers flow again.
+        waiting.clear();
+        worker.session_event(Some(Event::Output(nag)));
+        worker.send_replies();
+        assert!(matches!(queue.try_recv(), Ok(Command::Reply(..))));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -223,7 +223,7 @@ impl Render for Bare {
                         let frame = s.term.frame().expect("build frame");
                         let built = t.elapsed();
                         let t = Instant::now();
-                        s.painter.as_mut().unwrap().paint(&frame, area, window, cx);
+                        s.painter.as_mut().unwrap().paint(&frame, area, true, None, window, cx);
                         let painted = t.elapsed();
                         if let Some(b) = &mut s.bench {
                             if b.n >= WARMUP {
