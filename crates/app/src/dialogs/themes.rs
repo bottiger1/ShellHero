@@ -212,7 +212,6 @@ impl Render for ThemesForm {
         let shown = self.editing.clone().unwrap_or_else(|| self.theme.name.clone());
         let is_default = store.settings.theme == shown;
         let mut form = column()
-            .pr_2()
             .child(
                 line()
                     .child(dropdown("pick-theme", shown.clone(), names, move |i, window, cx| {

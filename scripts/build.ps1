@@ -42,7 +42,16 @@ try {
     # Only the program is replaced. SshTabs.json beside it holds the saved servers.
     $dist = Join-Path $root 'dist\SshTabs'
     New-Item -ItemType Directory $dist -Force | Out-Null
-    Copy-Item 'target\release\sshtabs.exe' (Join-Path $dist 'SshTabs.exe') -Force
+    $exe = Join-Path $dist 'SshTabs.exe'
+    $old = Join-Path $dist 'SshTabs.old.exe'
+    Remove-Item $old -ErrorAction SilentlyContinue
+    try { Copy-Item 'target\release\sshtabs.exe' $exe -Force }
+    catch [IO.IOException] {
+        # It is running. Windows lets a running program be renamed, not replaced.
+        Move-Item $exe $old
+        Copy-Item 'target\release\sshtabs.exe' $exe
+        Write-Host 'SshTabs is running. Close and open it to use the new version.'
+    }
     # Earlier versions needed these.
     'ghostty-vt.dll', 'THIRD-PARTY-LICENSES.txt' | ForEach-Object { Remove-Item (Join-Path $dist $_) -ErrorAction SilentlyContinue }
     Write-Host "Ready: $dist\SshTabs.exe"

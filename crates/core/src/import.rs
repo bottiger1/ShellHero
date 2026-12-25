@@ -512,7 +512,7 @@ pub struct Places {
 fn convert(path: &Path, passphrase: Option<&str>, dir: &Path) -> Result<PathBuf, KeyError> {
     if !keys::is_ppk(path) {
         // Already in OpenSSH's format, or unreadable, which this reports.
-        return keys::inspect(path).map(|_| path.into());
+        return keys::inspect(path, None).map(|_| path.into());
     }
     let pair = keys::convert_ppk(path, passphrase, passphrase)?;
     let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -522,7 +522,7 @@ fn convert(path: &Path, passphrase: Option<&str>, dir: &Path) -> Result<PathBuf,
         match pair.save_new(&to) {
             Ok(()) => return Ok(to),
             Err(KeyError::Exists(_)) => {
-                if keys::inspect(&to).is_ok_and(|old| old.fingerprint() == pair.fingerprint()) {
+                if keys::inspect(&to, None).is_ok_and(|old| old.fingerprint() == pair.fingerprint()) {
                     return Ok(to);
                 }
                 n += 1;

@@ -12,16 +12,15 @@ use gpui_kit::{
         input::{Input, InputEvent, InputState},
         list::ListItem,
         menu::{PopupMenu, PopupMenuItem},
-        resizable::{h_resizable, resizable_panel},
         tab::{Tab, TabBar},
         tree::{TreeEvent, TreeItem, TreeState, tree},
     },
-    div, prelude::*, px,
+    div, prelude::*, px, relative,
 };
 use sshtabs_core::store::{Server, clean_folder, new_id};
 
 use crate::{
-    dialogs, overview,
+    dialogs::{self, line}, overview,
     shared::{Notice, Shared},
     tab::{self, Status, TabEvent, TabView},
     tunnels,
@@ -64,6 +63,8 @@ pub struct Workspace {
     tabs: Vec<OpenTab>,
     active: usize,
     show_tunnels: bool,
+    /// The saved servers, over the left of the terminal. Always there without a tab.
+    show_servers: bool,
     search: Entity<InputState>,
     tree: Entity<TreeState>,
     closed_folders: HashSet<SharedString>,
@@ -226,6 +227,7 @@ impl Workspace {
             tabs: Vec::new(),
             active: 0,
             show_tunnels: false,
+            show_servers: true,
             search,
             tree,
             closed_folders: HashSet::new(),
@@ -258,6 +260,7 @@ impl Workspace {
             self.tabs.push(OpenTab { view: None, _events: None });
             self.tabs.len() - 1
         });
+        self.show_servers = false;
         self.select(index, window, cx);
     }
 
@@ -271,6 +274,7 @@ impl Workspace {
         let view = cx.new(|cx| TabView::new(server, window, cx));
         let events = cx.subscribe(&view, |_, _, _: &TabEvent, cx| cx.notify());
         self.tabs.push(OpenTab { view: Some(view), _events: Some(events) });
+        self.show_servers = false;
         self.select(self.tabs.len() - 1, window, cx);
     }
 
@@ -336,6 +340,7 @@ impl Workspace {
 
     fn remove(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.remove(i);
+        self.show_servers |= self.tabs.is_empty();
         let active = if i < self.active { self.active - 1 } else { self.active };
         self.select(active, window, cx);
     }
@@ -372,29 +377,32 @@ impl Workspace {
         });
     }
 
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        save(cx, |store| store.settings.sidebar_hidden ^= true);
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_servers {
+            return self.hide_servers(window, cx);
+        }
+        self.show_servers = true;
+        // Typing searches at once.
+        self.search.update(cx, |search, cx| search.focus(window, cx));
+        cx.notify();
+    }
+
+    fn hide_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Without a tab there is nothing under it.
+        if self.show_servers && !self.tabs.is_empty() {
+            self.show_servers = false;
+            self.select(self.active, window, cx);
+        }
     }
 
     // --- Drawing
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let hidden = Shared::settings(cx).sidebar_hidden;
         let this = cx.entity();
         let bar = TabBar::new("tabs")
             .selected_index(self.active)
             .max_width(px(220.))
             .menu(true)
-            .prefix(
-                div().px_1().child(
-                    Button::new("sidebar")
-                        .ghost()
-                        .small()
-                        .icon(if hidden { IconName::PanelLeftOpen } else { IconName::PanelLeftClose })
-                        .tooltip(if hidden { "Show servers" } else { "Hide servers" })
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                ),
-            )
             .suffix(
                 div().px_1().child(
                     Button::new("quick")
@@ -445,8 +453,40 @@ impl Workspace {
         }))
     }
 
+    fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let button = |id: &'static str, icon: Lucide, label: &'static str| {
+            Button::new(id).ghost().small().icon(icon).label(label)
+        };
+        line()
+            .flex_none()
+            .gap_1()
+            .h(px(34.))
+            .px_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
+            .child(
+                button("sidebar", Lucide::Server, "Servers")
+                    .selected(self.show_servers)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx))),
+            )
+            .child(button("add", Lucide::Plus, "New server").on_click(|_, window, cx| {
+                dialogs::server::edit(Shared::settings(cx).new_server(), true, window, cx);
+            }))
+            .child(button("overview", Lucide::Cable, "Tunnels").on_click(
+                cx.listener(|this, _, window, cx| this.show_overview(window, cx)),
+            ))
+            .child(button("keys", Lucide::KeyRound, "Keys").on_click(|_, window, cx| {
+                dialogs::keys::open(window, cx);
+            }))
+            .child(button("settings", Lucide::Settings, "Settings").on_click(|_, window, cx| {
+                dialogs::settings::open(window, cx);
+            }))
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (this, menu) = (cx.entity(), cx.entity());
+        let (this, menu, end) = (cx.entity(), cx.entity(), cx.entity());
         let empty = Shared::get(cx).store.servers.is_empty();
         let servers = tree(&self.tree, move |i, entry, _, _, cx| {
             let item = entry.item();
@@ -457,9 +497,35 @@ impl Workspace {
                 _ => Lucide::Server,
             };
             let (this, id) = (this.clone(), item.id.clone());
-            ListItem::new(i).py_0p5().child(
+            let zones = match Row::from_id(&item.id) {
+                // Under an open folder come the things in it, not the next folder.
+                Row::Folder(f) if entry.is_expanded() && !item.children.is_empty() => {
+                    vec![drop_zone(&this, Place::Before(f.clone()), 0., 0.35), drop_zone(&this, Place::Into(f), 0.35, 0.65)]
+                }
+                Row::Folder(f) => vec![
+                    drop_zone(&this, Place::Before(f.clone()), 0., 0.3),
+                    drop_zone(&this, Place::Into(f.clone()), 0.3, 0.4),
+                    drop_zone(&this, Place::After(f), 0.7, 0.3),
+                ],
+                Row::Server(id) => {
+                    let folder = Shared::get(cx).store.server(&id).map(|s| clean_folder(&s.folder)).unwrap_or_default();
+                    vec![drop_zone(&this, Place::Into(folder), 0., 1.)]
+                }
+            };
+            ListItem::new(i).py_0().child(
                 div()
                     .id(("row", i))
+                    .relative()
+                    .w_full()
+                    .py_0p5()
+                    .when(folder, |row| {
+                        let Row::Folder(path) = Row::from_id(&item.id) else { return row };
+                        row.on_drag(DraggedFolder(path), |dragged, _, _, cx| {
+                            let dragged = dragged.clone();
+                            cx.new(|_| dragged)
+                        })
+                    })
+                    .children(zones)
                     .flex()
                     .items_center()
                     .gap_2()
@@ -481,42 +547,37 @@ impl Workspace {
             )
         })
         .context_menu(move |_, entry, m, window, cx| row_menu(&menu, Row::from_id(&entry.item().id), m, window, cx));
-        let button = |id: &'static str, icon: Lucide, label: &'static str| {
-            Button::new(id).ghost().small().icon(icon).label(label)
-        };
-        // A button as wide as its cell would centre its words.
-        let left = |button: Button| div().flex().child(button);
         div()
-            .size_full()
+            .absolute()
+            .top_0()
+            .left_0()
+            .h_full()
+            .w(px(280.))
+            .max_w_full()
+            .occlude()
+            .border_r_1()
+            .border_color(cx.theme().border)
+            .shadow_lg()
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" && !this.tabs.is_empty() {
+                    cx.stop_propagation();
+                    this.hide_servers(window, cx);
+                }
+            }))
             .flex()
             .flex_col()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
-            .child(
-                div()
-                    .px_1()
-                    .pt_1()
-                    .grid()
-                    .grid_cols(2)
-                    .child(left(button("add", Lucide::Plus, "Server").on_click(|_, window, cx| {
-                        dialogs::server::edit(Shared::settings(cx).new_server(), true, window, cx);
-                    })))
-                    .child(left(button("overview", Lucide::Cable, "Tunnels").on_click(
-                        cx.listener(|this, _, window, cx| this.show_overview(window, cx)),
-                    )))
-                    .child(left(button("keys", Lucide::KeyRound, "Keys").on_click(|_, window, cx| {
-                        dialogs::keys::open(window, cx);
-                    })))
-                    .child(left(button("settings", Lucide::Settings, "Settings").on_click(|_, window, cx| {
-                        dialogs::settings::open(window, cx);
-                    }))),
-            )
             .child(div().p_2().child(Input::new(&self.search).small().prefix(IconName::Search).cleanable(true)))
             .child(
                 div()
                     .id("servers")
                     .flex_1()
                     .min_h_0()
+                    // Below the last row.
+                    .on_drop(move |dragged: &DraggedFolder, _, cx| {
+                        end.update(cx, |this, cx| this.drop_folder(&dragged.0, &Place::Into(String::new()), cx));
+                    })
                     .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                         let row = this.tree.read(cx).selected_item().map(|i| Row::from_id(&i.id));
                         if e.keystroke.key == "enter" && let Some(Row::Server(id)) = row {
@@ -540,55 +601,138 @@ impl Workspace {
             )
     }
 
+    /// What was copied or pasted at the left, tunnels and encryption at the right.
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = self.active().map(|view| view.read(cx));
         let theme = cx.theme();
-        let (icon, color, text) = match view.map_or(&Status::Connecting, |v| &v.status) {
-            _ if view.is_none() => (None, theme.muted_foreground, String::new()),
-            Status::Connecting => (None, theme.muted_foreground, "Connecting...".to_string()),
-            Status::Connected { kex, post_quantum: true } => {
-                (Some(Lucide::ShieldCheck), theme.success, format!("Connected with post-quantum encryption ({kex})"))
-            }
-            Status::Connected { kex, .. } => {
-                (Some(Lucide::Lock), theme.muted_foreground, format!("Connected, not post-quantum ({kex})"))
-            }
-            Status::Closed(_) => (None, theme.muted_foreground, "Not connected".to_string()),
-        };
-        let tunnels = view.map(|v| tunnels::summary(&v.tunnels).unwrap_or_else(|| "Tunnels".into()));
-        let notice = self.notice.as_ref().map(|(text, _)| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
+        let left = match (&self.notice, view.map(|v| &v.status)) {
+            (Some((text, _)), _) => line()
                 .gap_1()
                 .text_color(theme.foreground)
                 .child(Icon::new(IconName::Check).xsmall().text_color(theme.success))
-                .child(text.clone())
+                .child(text.clone()),
+            (None, Some(Status::Connecting)) => line().child("Connecting..."),
+            (None, Some(Status::Closed(_))) => line().child("Not connected"),
+            _ => line(),
+        };
+        let tunnels = view.map(|v| tunnels::summary(&v.tunnels).unwrap_or_else(|| "Tunnels".into()));
+        let security = view.and_then(|v| match &v.status {
+            Status::Connected { security } => Some((format!("{} ({})", v.title(), overview::address(&v.server)), security.clone())),
+            _ => None,
         });
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .h(px(26.))
-                .px_3()
-                .border_t_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .children(icon.map(|i| Icon::new(i).xsmall().text_color(color)))
-                .child(div().flex_1().truncate().child(text))
-                .children(notice)
-                .children(tunnels.map(|label| {
-                    Button::new("tunnels").ghost().xsmall().label(label).selected(self.show_tunnels).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.show_tunnels ^= true;
-                            cx.notify();
-                        }),
-                    )
-                }))
+        line()
+            .flex_none()
+            .h(px(26.))
+            .px_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(left.flex_1().min_w_0().truncate())
+            .children(tunnels.map(|label| {
+                Button::new("tunnels").ghost().xsmall().label(label).selected(self.show_tunnels).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.show_tunnels ^= true;
+                        cx.notify();
+                    },
+                ))
+            }))
+            .children(security.map(|(server, security)| {
+                let (icon, color, tip) = if security.post_quantum() {
+                    (Lucide::ShieldCheck, theme.success, "Post-quantum encryption. Click for details")
+                } else {
+                    (Lucide::Lock, theme.muted_foreground, "Encrypted, not post-quantum. Click for details")
+                };
+                Button::new("security").ghost().xsmall().icon(Icon::new(icon).text_color(color)).tooltip(tip).on_click(
+                    move |_, window, cx| dialogs::connection::open(server.clone(), security.clone(), window, cx),
+                )
+            }))
     }
+
+    /// Moves a folder and keeps closed ones closed under their new path.
+    fn place_folder(&mut self, folder: &str, parent: &str, before: Option<&str>, cx: &mut Context<Self>) {
+        let mut result = Ok(String::new());
+        save(cx, |store| result = store.place_folder(folder, parent, before));
+        match result {
+            Ok(to) => {
+                let old = format!("f:{folder}");
+                self.closed_folders = std::mem::take(&mut self.closed_folders)
+                    .into_iter()
+                    .map(|id| match id.strip_prefix(&old) {
+                        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("f:{to}{rest}").into(),
+                        _ => id,
+                    })
+                    .collect();
+            }
+            Err(e) => crate::alert(&e, cx),
+        }
+    }
+
+    fn drop_folder(&mut self, dragged: &str, place: &Place, cx: &mut Context<Self>) {
+        let parent_of = |f: &str| f.rsplit_once('/').map_or(String::new(), |(up, _)| up.to_owned());
+        match place {
+            Place::Into(parent) => self.place_folder(dragged, parent, None, cx),
+            Place::Before(f) => self.place_folder(dragged, &parent_of(f), Some(f), cx),
+            Place::After(f) => {
+                let beside = Shared::get(cx).store.beside(f);
+                let next = beside.iter().skip_while(|b| *b != f).nth(1);
+                self.place_folder(dragged, &parent_of(f), next.map(String::as_str), cx);
+            }
+        }
+    }
+}
+
+/// Where a dragged folder can go.
+#[derive(Clone)]
+enum Place {
+    Before(String),
+    /// Into this folder, or to the top level when empty. Always at the end.
+    Into(String),
+    After(String),
+}
+
+/// A folder being dragged, and what it looks like under the mouse.
+#[derive(Clone)]
+struct DraggedFolder(String);
+
+impl Render for DraggedFolder {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self.0.rsplit('/').next().unwrap_or_default().to_owned();
+        line()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().popover_foreground)
+            .text_sm()
+            .child(Icon::new(Lucide::Folder).small())
+            .child(name)
+    }
+}
+
+/// A part of a row, from `top` down for `height` of it, that takes a dragged folder.
+fn drop_zone(this: &Entity<Workspace>, place: Place, top: f32, height: f32) -> gpui_kit::Div {
+    let (this, mark) = (this.clone(), place.clone());
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(relative(top))
+        .h(relative(height))
+        .drag_over::<DraggedFolder>(move |style, _, _, cx| {
+            let color = cx.theme().primary;
+            match mark {
+                Place::Before(_) => style.border_t_2().border_color(color),
+                Place::Into(_) => style.bg(color.opacity(0.2)),
+                Place::After(_) => style.border_b_2().border_color(color),
+            }
+        })
+        .on_drop(move |dragged: &DraggedFolder, _, cx| {
+            this.update(cx, |this, cx| this.drop_folder(&dragged.0, &place, cx));
+        })
 }
 
 fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> PopupMenu {
@@ -692,6 +836,18 @@ fn row_menu(
             }))
         }
         Row::Folder(path) => {
+            let store = &Shared::get(cx).store;
+            let (beside, arranged) = (store.beside(&path), store.folders_arranged);
+            let at = beside.iter().position(|f| *f == path).unwrap_or(0);
+            let shift = |title: &'static str, possible: bool, before: Option<String>| {
+                let (this, path) = (this.clone(), path.clone());
+                PopupMenuItem::new(title).disabled(!possible).on_click(move |_, _, cx| {
+                    let parent = path.rsplit_once('/').map_or("", |(up, _)| up);
+                    this.update(cx, |this, cx| this.place_folder(&path, parent, before.as_deref(), cx));
+                })
+            };
+            let up = shift("Move up", at > 0, at.checked_sub(1).map(|i| beside[i].clone()));
+            let down = shift("Move down", at + 1 < beside.len(), beside.get(at + 2).cloned());
             let (inside, new, rename, delete) = (path.clone(), path.clone(), path.clone(), path);
             menu.item(PopupMenuItem::new("New server here...").on_click(move |_, window, cx| {
                 let server = Server { folder: inside.clone(), ..Shared::settings(cx).new_server() };
@@ -711,6 +867,14 @@ fn row_menu(
                     Ok(())
                 });
             }))
+            .separator()
+            .item(up)
+            .item(down)
+            .when(arranged, |menu| {
+                menu.item(PopupMenuItem::new("Sort all folders by name").on_click(|_, _, cx| {
+                    save(cx, |store| store.folders_arranged = false);
+                }))
+            })
             .separator()
             .item(PopupMenuItem::new("Delete...").danger().on_click(move |_, window, cx| {
                 let path = delete.clone();
@@ -747,14 +911,14 @@ fn new_folder(parent: &str, window: &mut Window, cx: &mut App) {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hidden = Shared::settings(cx).sidebar_hidden;
         let content = match self.active() {
             Some(view) => div().flex_1().min_h_0().child(view.clone()),
             None if !self.tabs.is_empty() => {
                 let tabs = self.terminals().cloned().collect();
                 div().flex_1().min_h_0().child(overview::page(&cx.entity(), tabs, cx))
             }
-            None => div().flex_1().flex().flex_col().items_center().justify_center().gap_2().child(dialogs::hint(
+            // Beside the servers, which are always shown now.
+            None => div().pl(px(280.)).flex_1().flex().flex_col().items_center().justify_center().gap_2().child(dialogs::hint(
                 "Double-click a server to connect, or press Ctrl+Shift+T for a quick connection.",
                 cx,
             )),
@@ -764,9 +928,26 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
+            .child(self.render_bar(cx))
             .child(self.render_tabs(cx))
-            .child(content)
-            .children(panel)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(content)
+                    .children(panel)
+                    .when(self.show_servers, |area| {
+                        // A click beside the servers closes them and still reaches what is there.
+                        area.child(div().absolute().size_full().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| this.hide_servers(window, cx)),
+                        ))
+                        .child(self.render_sidebar(cx))
+                    }),
+            )
             .child(self.render_status(cx));
         div()
             .size_full()
@@ -783,18 +964,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Bigger, _, cx| this.zoom(1., cx)))
             .on_action(cx.listener(|this, _: &Smaller, _, cx| this.zoom(-1., cx)))
             .on_action(cx.listener(|this, _: &NormalSize, _, cx| this.zoom(0., cx)))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
-            .child(
-                h_resizable("window")
-                    .child(
-                        resizable_panel()
-                            .size(px(240.))
-                            .size_range(px(160.)..px(600.))
-                            .visible(!hidden)
-                            .child(self.render_sidebar(cx)),
-                    )
-                    .child(resizable_panel().child(main)),
-            )
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
+            .child(main)
     }
 }
 

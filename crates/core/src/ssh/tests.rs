@@ -365,7 +365,10 @@ net_test!(password_shell_resize_and_exit, {
     let server = TestServer::start(Setup::default()).await;
     let mut tab = Tab::open(&server, |o| (o.cols, o.rows) = (132, 43));
     let c = tab.connected().await;
-    assert!(c.post_quantum && c.typed_password.is_none());
+    assert!(c.security.post_quantum() && c.typed_password.is_none());
+    let s = c.security;
+    assert_eq!((s.server_key.as_str(), &s.sent), ("ssh-ed25519", &s.received));
+    assert!(s.fingerprint.starts_with("SHA256:") && s.sent.0.contains("chacha20") && s.sent.1 == "part of the encryption", "{s:?}");
     tab.output("xterm-256color 132x43").await;
     tab.commands.send(Command::Resize { cols: 90, rows: 20 }).unwrap();
     tab.output("resized 90x20").await;
@@ -576,9 +579,9 @@ fn automatic_login_can_be_turned_off_without_losing_anything() {
 
 net_test!(rejected_methods_are_not_used, {
     let server = TestServer::start(Setup::default()).await;
-    let first = Tab::open(&server, |_| {}).connected().await.kex;
+    let first = Tab::open(&server, |_| {}).connected().await.security.kex;
     let reject = |names: Vec<String>| Tab::open(&server, |o| o.rejected = names);
-    let second = reject(vec![first.clone()]).connected().await.kex;
+    let second = reject(vec![first.clone()]).connected().await.security.kex;
     assert_ne!(first, second);
 
     // Every kind can be rejected by the name it has in the list.
@@ -609,7 +612,7 @@ net_test!(post_quantum_settings, {
         let server = TestServer::start(setup).await;
         let mut tab = Tab::open(&server, |o| o.post_quantum = mode);
         let c = tab.connected().await;
-        (c.kex, c.post_quantum)
+        (c.security.kex.clone(), c.security.post_quantum())
     };
     let all = [k::MLKEM768X25519_SHA256, k::SNTRUP761X25519_SHA512, k::CURVE25519];
     assert_eq!(try_it(kex(&all), PqMode::Prefer).await, ("mlkem768x25519-sha256".into(), true));

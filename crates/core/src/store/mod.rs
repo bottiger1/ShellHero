@@ -165,7 +165,6 @@ pub struct Settings {
     pub drawing: Drawing,
     pub frame_limits: Limits,
     pub import_offered: bool,
-    pub sidebar_hidden: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -186,7 +185,6 @@ impl Default for Settings {
             drawing: Drawing::Automatic,
             frame_limits: Limits::default(),
             import_offered: false,
-            sidebar_hidden: false,
             extra: Map::new(),
         }
     }
@@ -225,6 +223,7 @@ impl Settings {
 struct DataFile {
     settings: Settings,
     folders: Vec<String>,
+    folders_arranged: bool,
     servers: Vec<Server>,
     themes: Vec<Theme>,
     #[serde(flatten)]
@@ -250,6 +249,8 @@ pub struct Store {
     pub servers: Vec<Server>,
     /// Folders, including empty ones. Folders that hold servers may be missing here.
     pub folders: Vec<String>,
+    /// Whether `folders` is in the order the user chose. Otherwise they are shown by name.
+    pub folders_arranged: bool,
     /// The user's own themes. See [`Store::themes`] for all of them.
     pub custom_themes: Vec<Theme>,
     extra: Map<String, Value>,
@@ -354,6 +355,7 @@ impl Store {
             settings: data.settings,
             servers: data.servers,
             folders: data.folders,
+            folders_arranged: data.folders_arranged,
             custom_themes: data.themes,
             extra: data.extra,
             saved,
@@ -375,6 +377,7 @@ impl Store {
         let data = DataFile {
             settings: self.settings.clone(),
             folders: self.folders.clone(),
+            folders_arranged: self.folders_arranged,
             servers: self.servers.clone(),
             themes: self.custom_themes.clone(),
             extra: self.extra.clone(),
@@ -440,17 +443,62 @@ impl Store {
         true
     }
 
-    /// Every folder, including parents and those only named by a server, sorted.
+    /// Every folder, including parents and those only named by a server, in the order shown.
     pub fn all_folders(&self) -> Vec<String> {
-        let mut all = std::collections::BTreeSet::new();
-        for path in self.folders.iter().chain(self.servers.iter().map(|s| &s.folder)) {
+        let mut known = Vec::new();
+        let mut add = |path: &str| {
             let path = clean_folder(path);
-            all.extend(path.match_indices('/').map(|(i, _)| path[..i].to_owned()));
-            if !path.is_empty() {
-                all.insert(path);
+            let parents = path.match_indices('/').map(|(i, _)| &path[..i]);
+            for p in parents.chain([path.as_str()]).filter(|p| !p.is_empty()) {
+                if !known.iter().any(|k| k == p) {
+                    known.push(p.to_owned());
+                }
+            }
+        };
+        self.folders.iter().for_each(|f| add(f));
+        // Those only named by a server come last, by name.
+        let named: std::collections::BTreeSet<_> = self.servers.iter().map(|s| &s.folder).collect();
+        named.into_iter().for_each(|f| add(f));
+        if !self.folders_arranged {
+            known.sort();
+        }
+        fn level(parent: &str, known: &[String], all: &mut Vec<String>) {
+            for path in known.iter().filter(|p| split(p).0 == parent) {
+                all.push(path.clone());
+                level(path, known, all);
             }
         }
-        all.into_iter().collect()
+        let mut all = Vec::with_capacity(known.len());
+        level("", &known, &mut all);
+        all
+    }
+
+    /// The folders beside this one, itself included, in the order shown.
+    pub fn beside(&self, folder: &str) -> Vec<String> {
+        self.all_folders().into_iter().filter(|f| split(f).0 == split(folder).0).collect()
+    }
+
+    /// Moves a folder with everything in it into `parent`, before the folder `before` or else last.
+    /// Returns its new path. From then on folders keep the order they have, instead of going by name.
+    pub fn place_folder(&mut self, folder: &str, parent: &str, before: Option<&str>) -> Result<String, String> {
+        let name = split(folder).1;
+        let to = clean_folder(&format!("{parent}/{name}"));
+        // Into itself, or before itself.
+        if inside(parent, folder) || before == Some(folder) {
+            return Ok(folder.into());
+        }
+        let mut all = self.all_folders();
+        if to != folder && all.contains(&to) {
+            let place = if parent.is_empty() { "The top level" } else { parent };
+            return Err(format!("{place} already has a folder named {name}."));
+        }
+        let moved: Vec<_> =
+            all.extract_if(.., |f| inside(f, folder)).map(|f| format!("{to}{}", &f[folder.len()..])).collect();
+        let at = before.and_then(|b| all.iter().position(|f| f == b)).unwrap_or(all.len());
+        all.splice(at..at, moved);
+        (self.folders, self.folders_arranged) = (all, true);
+        self.rename_in_servers(folder, &to);
+        Ok(to)
     }
 
     /// Renames or moves a folder with everything in it.
@@ -462,14 +510,18 @@ impl Store {
         }
         // Keep the parents, which may only exist because of this folder.
         self.folders = self.all_folders();
-        let defaults = self.settings.server_defaults.iter_mut();
-        for path in self.folders.iter_mut().chain(self.servers.iter_mut().chain(defaults).map(|s| &mut s.folder)) {
-            if inside(path, from) {
-                *path = format!("{to}{}", &path[from.len()..]);
-            }
+        for path in self.folders.iter_mut().filter(|f| inside(f, from)) {
+            *path = format!("{to}{}", &path[from.len()..]);
         }
-        self.folders.sort();
-        self.folders.dedup();
+        self.rename_in_servers(from, &to);
+        self.folders = self.all_folders();
+    }
+
+    fn rename_in_servers(&mut self, from: &str, to: &str) {
+        let defaults = self.settings.server_defaults.iter_mut();
+        for s in self.servers.iter_mut().chain(defaults).filter(|s| inside(&s.folder, from)) {
+            s.folder = format!("{to}{}", &s.folder[from.len()..]);
+        }
     }
 
     pub fn servers_in(&self, folder: &str) -> usize {
@@ -485,6 +537,11 @@ impl Store {
             s.folder.clear();
         }
     }
+}
+
+/// The folder a folder is in, and its own name.
+fn split(folder: &str) -> (&str, &str) {
+    folder.rsplit_once('/').unwrap_or(("", folder))
 }
 
 fn inside(path: &str, folder: &str) -> bool {
@@ -622,6 +679,43 @@ mod tests {
         assert_eq!((s.port, s.username.as_str(), s.fill_login), (22, "me", true));
         // A saved password must not go to whatever address was typed.
         assert!(s.password.is_none());
+    }
+
+    #[test]
+    fn folders_can_be_arranged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.folders = ["C", "A/y", "A/x", "B"].map(String::from).into();
+        s.servers = vec![Server { folder: "A/y".into(), ..Default::default() }];
+        assert_eq!(s.all_folders(), ["A", "A/x", "A/y", "B", "C"]);
+
+        // Before another one, last, and into another one.
+        assert_eq!(s.place_folder("C", "", Some("A")).unwrap(), "C");
+        assert_eq!(s.all_folders(), ["C", "A", "A/x", "A/y", "B"]);
+        s.place_folder("A", "", None).unwrap();
+        assert_eq!(s.beside("A"), ["C", "B", "A"]);
+        assert_eq!(s.place_folder("A/y", "", Some("B")).unwrap(), "y");
+        assert_eq!((s.all_folders(), s.servers[0].folder.as_str()), (["C", "y", "B", "A", "A/x"].map(String::from).into(), "y"));
+        s.place_folder("B", "A", Some("A/x")).unwrap();
+        assert_eq!(s.all_folders(), ["C", "y", "A", "A/B", "A/x"]);
+
+        // Things that make no sense change nothing.
+        let before = s.all_folders();
+        s.place_folder("A", "A/x", None).unwrap();
+        s.place_folder("A", "", Some("A")).unwrap();
+        s.folders.push("x".into());
+        assert_eq!(s.place_folder("A/x", "", None).unwrap_err(), "The top level already has a folder named x.");
+        s.folders.pop();
+        assert_eq!(s.all_folders(), before);
+
+        // A new name keeps the place, new folders come last, and all of it is saved.
+        s.rename_folder("y", "z");
+        s.folders.push("New".into());
+        s.save().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        assert_eq!(s.all_folders(), ["C", "z", "A", "A/B", "A/x", "New"]);
+        s.folders_arranged = false;
+        assert_eq!(s.beside("z"), ["A", "C", "New", "z"]);
     }
 
     #[test]

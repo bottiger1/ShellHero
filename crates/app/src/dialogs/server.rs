@@ -229,7 +229,7 @@ impl Render for ServerForm {
             })
         };
         let port = div().w(px(80.)).child(small(&self.port));
-        let top = column().pr_2();
+        let top = column();
         let mut form = if self.defaults {
             top.child(hint("Every new server starts with these. Servers you already saved do not change.", cx))
                 .child(row("Port", port))

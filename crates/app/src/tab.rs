@@ -17,7 +17,7 @@ use gpui_kit::{
 use sshtabs_core::{
     live::{self, FromTab, ToTab},
     pacer::{Pacer, WindowState, on_battery},
-    ssh::{Command, End, EndKind, Event, Options, Question, TunnelStatus, known_hosts::KnownHosts},
+    ssh::{Command, End, EndKind, Event, Options, Question, Security, TunnelStatus, known_hosts::KnownHosts},
     store::{PqMode, Secret, Server},
     term::{self, Found, Frame, KeyPress, Mods, MouseAction},
 };
@@ -39,7 +39,7 @@ const SCROLLBAR: Pixels = px(18.);
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
     Connecting,
-    Connected { kex: String, post_quantum: bool },
+    Connected { security: Security },
     Closed(End),
 }
 
@@ -288,7 +288,7 @@ impl TabView {
             FromTab::Session(event) => match event {
                 Event::Ask(question) => self.ask(question, window, cx),
                 Event::Connected(c) => {
-                    self.status = Status::Connected { kex: c.kex, post_quantum: c.post_quantum };
+                    self.status = Status::Connected { security: c.security };
                     // With automatic login off, a saved password would never be used.
                     let saved = Shared::get(cx).store.server(&self.server.id).is_some_and(|s| s.fill_login);
                     self.save_offer = c.typed_password.filter(|_| saved).map(|p| (c.user, p));
@@ -564,6 +564,7 @@ impl TabView {
 
     fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_connected() && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+            shared::notice(shared::amount("Pasted", &text), cx);
             self.send(ToTab::Paste(text));
         }
     }

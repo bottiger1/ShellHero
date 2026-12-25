@@ -42,15 +42,20 @@ impl Global for Notice {}
 
 /// Puts text on the clipboard and says so in the status line.
 pub fn copy(text: String, cx: &mut App) {
-    cx.set_global(Notice(copied(&text).into()));
+    notice(format!("{} to the clipboard", amount("Copied", &text)), cx);
     cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
 
-fn copied(text: &str) -> String {
+pub fn notice(text: String, cx: &mut App) {
+    cx.set_global(Notice(text.into()));
+}
+
+/// Such as "Copied 3 lines".
+pub fn amount(done: &str, text: &str) -> String {
     match (text.lines().count(), text.chars().count()) {
-        (0 | 1, 1) => "Copied 1 character to the clipboard".into(),
-        (0 | 1, n) => format!("Copied {n} characters to the clipboard"),
-        (n, _) => format!("Copied {n} lines to the clipboard"),
+        (0 | 1, 1) => format!("{done} 1 character"),
+        (0 | 1, n) => format!("{done} {n} characters"),
+        (n, _) => format!("{done} {n} lines"),
     }
 }
 
@@ -62,12 +67,12 @@ pub fn theme_for(cx: &App, server: &Server) -> Theme {
 
 #[cfg(test)]
 mod tests {
-    use super::copied;
+    use super::amount;
 
     #[test]
-    fn copied_text_is_described() {
-        assert_eq!(copied("é"), "Copied 1 character to the clipboard");
-        assert_eq!(copied("héllo"), "Copied 5 characters to the clipboard");
-        assert_eq!(copied("a\r\nb\n"), "Copied 2 lines to the clipboard");
+    fn amounts_are_described() {
+        assert_eq!(amount("Copied", "é"), "Copied 1 character");
+        assert_eq!(amount("Copied", "héllo"), "Copied 5 characters");
+        assert_eq!(amount("Pasted", "a\r\nb\n"), "Pasted 2 lines");
     }
 }

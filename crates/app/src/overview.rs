@@ -75,7 +75,7 @@ fn totals<T>(groups: &[Group<T>]) -> String {
     format!("{on} active, {failed}{off} not active")
 }
 
-fn address(s: &Server) -> String {
+pub fn address(s: &Server) -> String {
     let host = if s.host.contains(':') { format!("[{}]", s.host) } else { s.host.clone() };
     let user = if s.username.is_empty() { String::new() } else { format!("{}@", s.username) };
     if s.port == 22 { format!("{user}{host}") } else { format!("{user}{host}:{}", s.port) }

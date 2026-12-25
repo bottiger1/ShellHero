@@ -151,15 +151,19 @@ pub fn load_private(path: &Path, passphrase: Option<&str>) -> Result<PrivateKey,
     }
 }
 
-/// Opens a key to show its public half. OpenSSH keys never need the passphrase for this.
-pub fn inspect(path: &Path) -> Result<KeyPair, KeyError> {
+/// Opens a key to show its public half. Only older formats need the passphrase for this.
+pub fn inspect(path: &Path, passphrase: Option<&str>) -> Result<KeyPair, KeyError> {
     let text = read(path)?;
     if looks_like_ppk(&text) {
         return Err(KeyError::IsPpk);
     }
     match PrivateKey::from_openssh(text.as_bytes()) {
         Ok(key) => Ok(key.into()),
-        Err(_) => load_private(path, None).map(KeyPair::from),
+        Err(_) => match load_private(path, None) {
+            Err(KeyError::NeedsPassphrase) if passphrase.is_some() => load_private(path, passphrase),
+            result => result,
+        }
+        .map(KeyPair::from),
     }
 }
 
@@ -309,7 +313,7 @@ mod tests {
             assert_eq!(body(&keygen(&path, pass)), body(&key.public_line()));
             assert!(key.public_line().ends_with("me@pc"));
             assert_eq!(fs::read_to_string(path.with_extension("pub")).unwrap().trim(), key.public_line());
-            assert_eq!(inspect(&path).unwrap().fingerprint(), key.fingerprint());
+            assert_eq!(inspect(&path, None).unwrap().fingerprint(), key.fingerprint());
         }
     }
 
@@ -329,7 +333,7 @@ mod tests {
             convert_ppk(&data(file), pass, pass).expect(file).save_new(&out).unwrap();
             let expected = fs::read_to_string(data(public)).unwrap();
             assert_eq!(body(&keygen(&out, pass.unwrap_or(""))), body(&expected), "{file}");
-            assert_eq!(inspect(&out).is_ok_and(|k| k.key.is_encrypted()), pass.is_some());
+            assert_eq!(inspect(&out, None).is_ok_and(|k| k.key.is_encrypted()), pass.is_some());
             assert_eq!(fs::read(data(file)).unwrap(), before);
         }
     }
@@ -373,5 +377,18 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert_eq!(text.matches(":(").count(), 2, "{text}");
         assert!(text.contains("SYSTEM") && !text.contains("(I)"), "{text}");
+    }
+
+    #[test]
+    fn old_encrypted_keys_show_their_public_half_with_the_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old");
+        let key = generate(KeyKind::Ed25519, "", None).unwrap();
+        let mut pem = Vec::new();
+        russh::keys::encode_pkcs8_pem_encrypted(&key.key, b"secret", 100, &mut pem).unwrap();
+        fs::write(&path, pem).unwrap();
+        assert!(matches!(inspect(&path, None), Err(KeyError::NeedsPassphrase)));
+        assert!(matches!(inspect(&path, Some("wrong")), Err(KeyError::WrongPassphrase)));
+        assert_eq!(inspect(&path, Some("secret")).unwrap().fingerprint(), key.fingerprint());
     }
 }

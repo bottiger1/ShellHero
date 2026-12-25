@@ -15,7 +15,7 @@ use sshtabs_core::{
 };
 
 use super::{
-    SecretField, buttons, cancel, choices, column, dropdown, heading, hint, line, problem, row,
+    SecretField, buttons, cancel, choices, column, dropdown, hint, line, problem, row,
     server::{key_file, key_row}, text, value,
 };
 use crate::{
@@ -30,7 +30,15 @@ const FONTS: [&str; 16] = [
     "Source Code Pro", "Ubuntu Mono",
 ];
 
+const PAGES: [&str; 5] = ["Login", "Servers", "Connection", "Terminal", "Drawing"];
+const LOGIN: usize = 0;
+const SERVERS: usize = 1;
+const CONNECTION: usize = 2;
+const TERMINAL: usize = 3;
+const DRAWING: usize = 4;
+
 struct SettingsForm {
+    page: usize,
     settings: Settings,
     key: Entity<InputState>,
     passphrase: SecretField,
@@ -59,6 +67,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
     let limit = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
     let key = s.default_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let form = SettingsForm {
+        page: LOGIN,
         key: text(&key, "None", window, cx),
         passphrase: SecretField::new(s.default_key_passphrase.clone(), window, cx),
         font: text(&s.font, "Consolas", window, cx),
@@ -90,19 +99,22 @@ fn limit(text: &str, name: &str) -> Result<Option<u32>, String> {
 }
 
 impl SettingsForm {
-    fn read(&self, cx: &App) -> Result<Settings, String> {
+    /// Fails with the page that has the problem, and what it is.
+    fn read(&self, cx: &App) -> Result<Settings, (usize, String)> {
         let mut s = self.settings.clone();
+        let on = |page| move |e| (page, e);
         let key = value(&self.key, cx);
-        s.default_key = if key.is_empty() { None } else { Some(key_file(&key)?) };
-        s.default_key_passphrase = self.passphrase.read(cx)?;
+        s.default_key = if key.is_empty() { None } else { Some(key_file(&key).map_err(on(LOGIN))?) };
+        s.default_key_passphrase = self.passphrase.read(cx).map_err(on(LOGIN))?;
+        s.keepalive_seconds = number(&value(&self.keepalive, cx), "The keepalive", 0, 3600).map_err(on(CONNECTION))?;
         let font = value(&self.font, cx);
         s.font = if font.is_empty() { Settings::default().font } else { font };
-        s.font_size = number(&value(&self.font_size, cx), "The font size", 5., 72.)?;
-        s.scrollback = number(&value(&self.scrollback, cx), "The scrollback", 0, 1_000_000)?;
-        s.keepalive_seconds = number(&value(&self.keepalive, cx), "The keepalive", 0, 3600)?;
-        s.frame_limits.screen = limit(&value(&self.screen, cx), "The frame limit")?;
-        s.frame_limits.background = limit(&value(&self.background, cx), "The background limit")?;
-        s.frame_limits.battery = limit(&value(&self.battery, cx), "The battery limit")?;
+        s.font_size = number(&value(&self.font_size, cx), "The font size", 5., 72.).map_err(on(TERMINAL))?;
+        s.scrollback = number(&value(&self.scrollback, cx), "The scrollback", 0, 1_000_000).map_err(on(TERMINAL))?;
+        let limit = |input, name| limit(&value(input, cx), name).map_err(on(DRAWING));
+        s.frame_limits.screen = limit(&self.screen, "The frame limit")?;
+        s.frame_limits.background = limit(&self.background, "The background limit")?;
+        s.frame_limits.battery = limit(&self.battery, "The battery limit")?;
         Ok(s)
     }
 
@@ -115,10 +127,11 @@ impl SettingsForm {
                 let server_defaults = old.server_defaults.clone();
                 store.settings = Settings { theme, rejected_methods, server_defaults, ..new };
             })
+            .map_err(|e| (self.page, e))
         });
         match result {
             Ok(()) => window.close_dialog(cx),
-            Err(e) => self.error = Some(e),
+            Err((page, e)) => (self.page, self.error) = (page, Some(e)),
         }
         cx.notify();
     }
@@ -178,8 +191,7 @@ impl SettingsForm {
     fn memory_use(&self, window: &Window, cx: &App) -> Option<String> {
         let lines = number(&value(&self.scrollback, cx), "", 0, 1_000_000).ok()?;
         let cell = f32::from(self.painter.as_ref()?.2.cell.width);
-        let sidebar = if self.settings.sidebar_hidden { 0. } else { 240. };
-        let cols = ((f32::from(window.viewport_size().width) - sidebar) / cell).clamp(20., 1000.) as u16;
+        let cols = (f32::from(window.viewport_size().width) / cell).clamp(20., 1000.) as u16;
         Some(memory_text(cols, lines))
     }
 
@@ -242,7 +254,7 @@ impl Render for SettingsForm {
             PqMode::Require => "Refuses servers that do not have post-quantum encryption.",
             PqMode::Off => "Never offers it. Only for servers that misbehave.",
         };
-        let preview = self.font_preview(window, cx);
+        let preview = (self.page == TERMINAL).then(|| self.font_preview(window, cx)).flatten();
         let memory = self.memory_use(window, cx);
         let rejected = match Shared::settings(cx).rejected_methods.len() {
             0 => "All are allowed.".to_string(),
@@ -250,90 +262,90 @@ impl Render for SettingsForm {
             n => format!("{n} are rejected."),
         };
         let restart = self.settings.drawing != Shared::settings(cx).drawing;
-        let form = column()
-            .pr_2()
-            .child(heading("Login"))
-            .child(row("Default key", key_row("browse-default", &self.key)))
-            .child(row(
-                "Key passphrase",
-                self.passphrase.draw("forget-default", |f: &mut Self| &mut f.passphrase, cx),
-            ))
-            .child(row(
-                "Post-quantum",
-                choices(
-                    "pq",
-                    &["Prefer", "Require", "Off"],
-                    self.settings.post_quantum as usize,
-                    pick(|s, i| s.post_quantum = [PqMode::Prefer, PqMode::Require, PqMode::Off][i]),
-                ),
-            ))
-            .child(row("", hint(explain, cx)))
-            .child(row(
-                "Methods",
-                line()
-                    .child(Button::new("methods").small().outline().label("Choose encryption methods...").on_click(
-                        |_, window, cx| super::methods::open(window, cx),
-                    ))
-                    .child(hint(rejected, cx)),
-            ))
-            .child(row(
-                "New servers",
-                line().child(Button::new("defaults").small().outline().label("Choose defaults...").on_click(
-                    |_, window, cx| super::server::edit_defaults(window, cx),
+        let form = match self.page {
+            LOGIN => column()
+                .child(row("Default key", key_row("browse-default", &self.key)))
+                .child(row(
+                    "Key passphrase",
+                    self.passphrase.draw("forget-default", |f: &mut Self| &mut f.passphrase, cx),
                 )),
-            ))
-            .child(row(
-                "Keepalive",
-                line().child(short(&self.keepalive)).child(div().text_sm().child("seconds, 0 for off")),
-            ))
-            .child(heading("Terminal"))
-            .child(row("Font", {
-                let (target, names) = (self.font.clone(), fonts.clone());
-                line()
-                    .child(div().flex_1().child(small(&self.font)))
-                    .child(dropdown("fonts", "Choose", fonts, move |i, window, cx| {
-                        target.update(cx, |input, cx| input.set_value(names[i].clone(), window, cx));
-                    }))
-                    .child(div().text_sm().child("Size"))
-                    .child(div().w(px(70.)).child(small(&self.font_size)))
-            }))
-            .children(preview.map(|p| row("Preview", p)))
-            .child(row(
-                "Scrollback",
-                line().child(short(&self.scrollback)).child(div().text_sm().child("lines, for new tabs")),
-            ))
-            .children(memory.map(|text| row("", hint(text, cx))))
-            .child(row(
-                "Colours",
-                line().child(Button::new("colours").small().outline().label("Choose colours...").on_click(
-                    |_, window, cx| super::themes::open(window, cx),
+            SERVERS => column()
+                .child(row(
+                    "New servers",
+                    line().child(Button::new("defaults").small().outline().label("Choose defaults...").on_click(
+                        |_, window, cx| super::server::edit_defaults(window, cx),
+                    )),
+                ))
+                .child(row(
+                    "putty-nd",
+                    line().child(Button::new("import").small().outline().label("Import servers...").on_click(
+                        |_, window, cx| {
+                            window.close_dialog(cx);
+                            window.defer(cx, super::import::open);
+                        },
+                    )),
                 )),
-            ))
-            .child(heading("Drawing"))
-            .child(row(
-                "Draw with",
-                choices(
-                    "drawing",
-                    &["Automatic", "CPU"],
-                    self.settings.drawing as usize,
-                    pick(|s, i| s.drawing = [Drawing::Automatic, Drawing::Cpu][i]),
-                ),
-            ))
-            .when(restart, |form| form.child(row("", hint("This applies after you restart SshTabs.", cx))))
-            .child(self.limit_row("screen", "Highest rate", &self.screen, "Match screen", &["240", "144", "120", "60", "30"]))
-            .child(self.limit_row("background", "In background", &self.background, "No extra limit", &["60", "30", "10", "5", "1"]))
-            .child(self.limit_row("battery", "On battery", &self.battery, "No extra limit", &["120", "60", "30"]))
-            .child(heading("Import"))
-            .child(row(
-                "putty-nd",
-                line().child(Button::new("import").small().outline().label("Import servers...").on_click(
-                    |_, window, cx| {
-                        window.close_dialog(cx);
-                        window.defer(cx, super::import::open);
-                    },
+            CONNECTION => column()
+                .child(row(
+                    "Post-quantum",
+                    choices(
+                        "pq",
+                        &["Prefer", "Require", "Off"],
+                        self.settings.post_quantum as usize,
+                        pick(|s, i| s.post_quantum = [PqMode::Prefer, PqMode::Require, PqMode::Off][i]),
+                    ),
+                ))
+                .child(row("", hint(explain, cx)))
+                .child(row(
+                    "Methods",
+                    line()
+                        .child(Button::new("methods").small().outline().label("Choose encryption methods...").on_click(
+                            |_, window, cx| super::methods::open(window, cx),
+                        ))
+                        .child(hint(rejected, cx)),
+                ))
+                .child(row(
+                    "Keepalive",
+                    line().child(short(&self.keepalive)).child(div().text_sm().child("seconds, 0 for off")),
                 )),
-            ))
-            ;
+            TERMINAL => column()
+                .child(row("Font", {
+                    let (target, names) = (self.font.clone(), fonts.clone());
+                    line()
+                        .child(div().flex_1().child(small(&self.font)))
+                        .child(dropdown("fonts", "Choose", fonts, move |i, window, cx| {
+                            target.update(cx, |input, cx| input.set_value(names[i].clone(), window, cx));
+                        }))
+                        .child(div().text_sm().child("Size"))
+                        .child(div().w(px(70.)).child(small(&self.font_size)))
+                }))
+                .children(preview.map(|p| row("Preview", p)))
+                .child(row(
+                    "Scrollback",
+                    line().child(short(&self.scrollback)).child(div().text_sm().child("lines, for new tabs")),
+                ))
+                .children(memory.map(|text| row("", hint(text, cx))))
+                .child(row(
+                    "Colours",
+                    line().child(Button::new("colours").small().outline().label("Choose colours...").on_click(
+                        |_, window, cx| super::themes::open(window, cx),
+                    )),
+                )),
+            _ => column()
+                .child(row(
+                    "Draw with",
+                    choices(
+                        "drawing",
+                        &["Automatic", "CPU"],
+                        self.settings.drawing as usize,
+                        pick(|s, i| s.drawing = [Drawing::Automatic, Drawing::Cpu][i]),
+                    ),
+                ))
+                .when(restart, |form| form.child(row("", hint("This applies after you restart SshTabs.", cx))))
+                .child(self.limit_row("screen", "Highest rate", &self.screen, "Match screen", &["240", "144", "120", "60", "30"]))
+                .child(self.limit_row("background", "In background", &self.background, "No extra limit", &["60", "30", "10", "5", "1"]))
+                .child(self.limit_row("battery", "On battery", &self.battery, "No extra limit", &["120", "60", "30"])),
+        };
         let save = Button::new("save").primary().label("Save").on_click(
             cx.listener(|this, _, window, cx| this.save(window, cx)),
         );
@@ -348,7 +360,12 @@ impl Render for SettingsForm {
                     .child(cancel())
                     .child(save),
             );
-        super::sheet(form, footer, window)
+        super::pages(&PAGES, self.page, form, footer, window, move |i, _, cx| {
+            this.update(cx, |this, cx| {
+                this.page = i;
+                cx.notify();
+            });
+        })
     }
 }
 

@@ -18,6 +18,7 @@ use sshtabs_core::{
 };
 use zeroize::Zeroizing;
 
+use crate::shared::Shared;
 use super::{buttons, choices, column, hint, line, problem, row, secret, text, value};
 
 type OnKey = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
@@ -25,8 +26,10 @@ type OnKey = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 struct Shown {
     public: String,
     fingerprint: String,
-    /// Where a new key was saved.
-    saved: Option<PathBuf>,
+    /// Where the key is.
+    path: PathBuf,
+    /// Which key it is, such as "Saved as".
+    about: &'static str,
 }
 
 struct KeysForm {
@@ -134,7 +137,8 @@ impl KeysForm {
             Ok::<_, KeyError>(Shown {
                 public: pair.public_line(),
                 fingerprint: pair.fingerprint(),
-                saved: Some(save_to),
+                path: save_to,
+                about: "Saved as",
             })
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -143,7 +147,8 @@ impl KeysForm {
                 this.busy = false;
                 match result {
                     Ok(shown) => {
-                        if let (Some(done), Some(path)) = (this.done.clone(), shown.saved.clone()) {
+                        if let Some(done) = this.done.clone() {
+                            let path = shown.path.clone();
                             window.close_dialog(cx);
                             window.defer(cx, move |window, cx| done(path, window, cx));
                         }
@@ -197,12 +202,25 @@ impl KeysForm {
         );
     }
 
-    fn inspect(&mut self, path: &Path, cx: &mut Context<Self>) {
-        match keys::inspect(path) {
+    /// Shows the public half of the default key, if there is one.
+    fn show_default(&mut self, cx: &mut Context<Self>) {
+        let settings = Shared::settings(cx);
+        let Some(path) = settings.default_key.clone() else { return };
+        // Without it, a key that needs it says so.
+        let passphrase = settings.default_key_passphrase.as_ref().and_then(|p| p.reveal().ok());
+        self.inspect(&path, passphrase.as_ref().map(|p| p.as_str()), "Default key:", cx);
+    }
+
+    fn inspect(&mut self, path: &Path, passphrase: Option<&str>, about: &'static str, cx: &mut Context<Self>) {
+        match keys::inspect(path, passphrase) {
             Ok(pair) => {
                 self.error = None;
-                self.shown =
-                    Some(Shown { public: pair.public_line(), fingerprint: pair.fingerprint(), saved: None });
+                self.shown = Some(Shown {
+                    public: pair.public_line(),
+                    fingerprint: pair.fingerprint(),
+                    path: path.into(),
+                    about,
+                });
             }
             Err(e) => {
                 self.shown = None;
@@ -234,12 +252,15 @@ impl Render for KeysForm {
             form.child(row("New passphrase", small(&self.pass).mask_toggle()))
                 .child(row("Repeat it", small(&self.again).mask_toggle()))
         };
-        let mut form = column().pr_2();
+        let mut form = column();
         if self.done.is_none() {
             let this = this.clone();
             form = form.child(choices("page", &["Generate", "Convert .ppk", "Show public key"], self.page, move |i, _, cx| {
                 this.update(cx, |this, cx| {
                     (this.page, this.error, this.shown) = (i, None, None);
+                    if i == 2 {
+                        this.show_default(cx);
+                    }
                     cx.notify();
                 });
             }));
@@ -303,14 +324,24 @@ impl Render for KeysForm {
                     ),
                 ))
             }
-            _ => form.child(div().child(Button::new("pick-key").small().outline().label("Choose a private key...").on_click(
-                cx.listener(|_, _, window, cx| {
-                    let this = cx.entity();
-                    super::pick_file(window, cx, move |path, _, cx| {
-                        this.update(cx, |this, cx| this.inspect(&path, cx));
-                    });
-                }),
-            ))),
+            _ => {
+                let none = Shared::settings(cx).default_key.is_none();
+                form.child(
+                    line()
+                        .child(Button::new("default-key").small().outline().label("Default key").disabled(none).on_click(
+                            cx.listener(|this, _, _, cx| this.show_default(cx)),
+                        ))
+                        .child(Button::new("pick-key").small().outline().label("Choose a private key...").on_click(
+                            cx.listener(|_, _, window, cx| {
+                                let this = cx.entity();
+                                super::pick_file(window, cx, move |path, _, cx| {
+                                    this.update(cx, |this, cx| this.inspect(&path, None, "Key:", cx));
+                                });
+                            }),
+                        )),
+                )
+                .when(none, |form| form.child(hint("No default key is set. You can choose one in Settings.", cx)))
+            }
         };
         form = form.children(self.error.clone().map(|e| problem(e, cx)));
         if let Some(shown) = &self.shown {
@@ -322,7 +353,7 @@ impl Render for KeysForm {
                     .rounded_md()
                     .bg(cx.theme().secondary)
                     .text_sm()
-                    .children(shown.saved.as_ref().map(|p| div().child(format!("Saved as {}", p.display()))))
+                    .child(div().child(format!("{} {}", shown.about, shown.path.display())))
                     .child(div().child("Public key, to add to ~/.ssh/authorized_keys on the server:"))
                     .child(div().font_family("Consolas").child(shown.public.clone()))
                     .child(div().font_family("Consolas").child(shown.fingerprint.clone()))

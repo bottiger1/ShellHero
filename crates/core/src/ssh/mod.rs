@@ -202,11 +202,27 @@ fn lost(e: &std::io::Error) -> String {
     }
 }
 
+/// How a connection is protected, by the names of the methods in use.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Security {
+    pub kex: String,
+    /// The kind of key that identifies the server, and its fingerprint.
+    pub server_key: String,
+    pub fingerprint: String,
+    /// Encryption and integrity check of what is sent, and of what is received.
+    pub sent: (String, String),
+    pub received: (String, String),
+}
+
+impl Security {
+    pub fn post_quantum(&self) -> bool {
+        kex::is_post_quantum(&self.kex)
+    }
+}
+
 #[derive(Debug)]
 pub struct Connected {
-    /// Key exchange method in use.
-    pub kex: String,
-    pub post_quantum: bool,
+    pub security: Security,
     /// A password the user just typed that worked, ready to be saved if they want.
     pub typed_password: Option<Secret>,
     /// The username that was used.
@@ -274,7 +290,7 @@ impl Events {
 
 #[derive(Default)]
 struct Shared {
-    kex: String,
+    security: Security,
     /// Why the handler gave up, when it knows better than russh.
     end: Option<End>,
 }
@@ -350,7 +366,13 @@ impl client::Handler for Client {
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         match self.verify(&key.public_key()).await {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                let key = key.public_key();
+                let security = &mut lock(&self.shared).security;
+                security.server_key = key.algorithm().to_string();
+                security.fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+                Ok(true)
+            }
             Err(end) => {
                 lock(&self.shared).end = Some(end);
                 Ok(false)
@@ -359,7 +381,15 @@ impl client::Handler for Client {
     }
 
     async fn kex_done(&mut self, _: Option<&[u8]>, names: &russh::Names, _: &mut client::Session) -> Result<(), Self::Error> {
-        lock(&self.shared).kex = names.kex.as_ref().to_owned();
+        let pair = |cipher: &str, mac: &str| {
+            // These check the integrity themselves, so the agreed method is not used.
+            let own = cipher.contains("gcm") || cipher.contains("poly1305");
+            (cipher.to_owned(), if own { "part of the encryption".into() } else { mac.to_owned() })
+        };
+        let security = &mut lock(&self.shared).security;
+        security.kex = names.kex.as_ref().to_owned();
+        security.sent = pair(names.client_cipher.as_ref(), names.client_mac.as_ref());
+        security.received = pair(names.server_cipher.as_ref(), names.server_mac.as_ref());
         Ok(())
     }
 
@@ -631,11 +661,10 @@ async fn session(
     writer.request_pty(true, "xterm-256color", cols.into(), rows.into(), 0, 0, &[]).await?;
     writer.request_shell(true).await?;
 
-    let kex = lock(shared).kex.clone();
+    let security = lock(shared).security.clone();
     events
         .send(Event::Connected(Connected {
-            post_quantum: kex::is_post_quantum(&kex),
-            kex,
+            security,
             typed_password: typed.password,
             user,
         }))

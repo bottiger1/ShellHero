@@ -50,7 +50,7 @@ impl MethodsForm {
 
 impl Render for MethodsForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut form = column().pr_2().child(hint(
+        let mut form = column().child(hint(
             "Untick a method to reject it. It is then never used, for any server. New connections follow this.",
             cx,
         ));

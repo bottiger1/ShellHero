@@ -1,6 +1,7 @@
 //! Windows inside the window, and the pieces they share.
 
 pub mod about;
+pub mod connection;
 pub mod import;
 pub mod keys;
 pub mod methods;
@@ -149,9 +150,55 @@ pub fn sheet(form: Div, footer: Div, window: &Window) -> Div {
         .flex()
         .flex_col()
         .max_h(room)
-        // Room at the sides, or the focus ring of the fields is cut off.
-        .child(div().flex_1().min_h_0().mx(px(-4.)).px_1().child(form).overflow_y_scrollbar())
+        .child(scrolling(form).flex_1().min_h_0().overflow_y_scrollbar())
         .child(footer.flex_none().pt_4())
+}
+
+/// A sheet with several pages, chosen at the left. It stays the same size on every page.
+pub fn pages(
+    names: &[&'static str],
+    page: usize,
+    form: Div,
+    footer: Div,
+    window: &Window,
+    pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> Div {
+    let height = (window.viewport_size().height - px(220.)).clamp(px(120.), px(430.));
+    let pick = Rc::new(pick);
+    let side = div().w(px(130.)).h_full().flex_none().flex().flex_col().gap_1().children(names.iter().enumerate().map(
+        |(i, name)| {
+            let pick = pick.clone();
+            Button::new(("page", i))
+                .ghost()
+                .small()
+                .w_full()
+                .label(*name)
+                // Pushes the name to the left. A button centres it otherwise.
+                .child(div().flex_1())
+                .selected(i == page)
+                .on_click(move |_, window, cx| pick(i, window, cx))
+        },
+    ));
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div().flex().gap_4().h(height).child(side).child(
+                // The name makes every page scroll by itself.
+                div()
+                    .id(("page-content", page))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(scrolling(form).size_full().overflow_y_scrollbar()),
+            ),
+        )
+        .child(footer.flex_none().pt_4())
+}
+
+/// Room at the sides: for the focus ring of the fields, and at the right for the scrollbar.
+fn scrolling(form: Div) -> Div {
+    div().mx(px(-4.)).pl_1().pr(px(20.)).child(form)
 }
 
 pub fn column() -> Div {

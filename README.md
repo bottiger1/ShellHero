@@ -2,7 +2,7 @@
 
 A simple tabbed SSH client for Windows, made to replace putty-nd. The terminal is Ghostty's.
 
-- Saved servers in folders, with automatic login by password or OpenSSH key
+- Saved servers in folders you can drag into any order, with automatic login by password or OpenSSH key
 - Local, remote and SOCKS tunnels, started and stopped per tab, with one page that lists them all
 - Post-quantum encryption when the server has it: prefer, require or off, per server
 - Encryption methods can be rejected by name
@@ -18,7 +18,8 @@ Needs Rust (the version in `rust-toolchain.toml` is fetched by rustup) and the V
     powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
 The result is one file, `dist\SshTabs\SshTabs.exe`. It can be copied anywhere you may write.
-Building again replaces only that file, not the saved servers beside it.
+Building again replaces only that file, not the saved servers beside it. If SshTabs is running, the old
+program is kept as `SshTabs.old.exe` until the next build.
 
 ## Where things are kept
 
