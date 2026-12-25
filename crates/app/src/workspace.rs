@@ -1,6 +1,6 @@
 //! The main window: saved servers, tabs and the status line.
 
-use std::collections::HashSet;
+use std::{cell::Cell, collections::HashSet, rc::Rc};
 
 use gpui_kit::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, NoAction, Render, SharedString,
@@ -8,7 +8,7 @@ use gpui_kit::{
     assets::IconName as Lucide,
     component::{
         ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
-        button::{Button, ButtonVariants as _},
+        button::{Button, ButtonVariant, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         list::ListItem,
         menu::{PopupMenu, PopupMenuItem},
@@ -168,7 +168,7 @@ impl Workspace {
                 cx.notify();
             }),
         ];
-        let this = cx.weak_entity();
+        let (this, asking) = (cx.weak_entity(), Rc::new(Cell::new(false)));
         window.on_window_should_close(cx, move |window, cx| {
             let open = this
                 .read_with(cx, |this, cx| this.tabs.iter().filter(|t| t.view.read(cx).is_open()).count())
@@ -181,8 +181,23 @@ impl Workspace {
             } else {
                 format!("{open} tabs are connected. Closing the window disconnects them.")
             };
-            if !window.has_active_dialog(cx) {
-                dialogs::confirm("Close SshTabs?", text, "Close", window, cx, |window, _| window.remove_window());
+            // Asks once, also when the close button is pressed again meanwhile.
+            if !asking.replace(true) {
+                let asking = asking.clone();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let asking = asking.clone();
+                    alert
+                        .confirm()
+                        .title("Close SshTabs?")
+                        .description(text.clone())
+                        .ok_text("Close")
+                        .ok_variant(ButtonVariant::Danger)
+                        .on_close(move |_, _, _| asking.set(false))
+                        .on_ok(|_, window, _| {
+                            window.remove_window();
+                            true
+                        })
+                });
             }
             false
         });
@@ -396,7 +411,11 @@ impl Workspace {
                         if e.click_count == 2
                             && let Row::Server(id) = Row::from_id(&id)
                         {
-                            this.update(cx, |this, cx| this.open_saved(&id, window, cx));
+                            // After this click is done, or the list takes the focus back.
+                            let this = this.clone();
+                            window.defer(cx, move |window, cx| {
+                                this.update(cx, |this, cx| this.open_saved(&id, window, cx));
+                            });
                         }
                     }),
             )

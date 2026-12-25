@@ -1,0 +1,44 @@
+# Builds the app into dist\SshTabs, ready to copy anywhere.
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+Push-Location $root
+try {
+    & "$PSScriptRoot\fetch-ghostty.ps1"
+    cargo build --release --locked -p sshtabs --bin sshtabs
+    if ($LASTEXITCODE) { throw 'The build failed.' }
+
+    $dist = Join-Path $root 'dist\SshTabs'
+    New-Item -ItemType Directory $dist -Force | Out-Null
+    Copy-Item 'target\release\sshtabs.exe' (Join-Path $dist 'SshTabs.exe') -Force
+    Copy-Item 'target\release\ghostty-vt.dll' $dist -Force
+
+    # Third-party licences: every library in the program, with the licence files it came with.
+    $target = 'x86_64-pc-windows-msvc'
+    $used = cargo tree --locked -p sshtabs -e normal --target $target --prefix none -f '{p}' |
+        ForEach-Object { ($_ -split ' ')[0..1] -join ' ' } | Sort-Object -Unique
+    if ($LASTEXITCODE) { throw 'Could not list the libraries.' }
+    $meta = cargo metadata --locked --format-version 1 --filter-platform $target | Out-String | ConvertFrom-Json
+    $texts = [ordered]@{}
+    $list = foreach ($p in $meta.packages | Sort-Object name, version) {
+        if ("$($p.name) v$($p.version)" -notin $used -or $p.name -like 'sshtabs*') { continue }
+        "$($p.name) $($p.version)  -  $($p.license)  -  $($p.repository)"
+        $dir = Split-Path $p.manifest_path
+        Get-ChildItem $dir -File | Where-Object Name -match '^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE)' | ForEach-Object {
+            $text = [IO.File]::ReadAllText($_.FullName).Trim()
+            if (-not $texts.Contains($text)) { $texts[$text] = @() }
+            $texts[$text] += "$($p.name) $($p.version)"
+        }
+    }
+    $out = New-Object Text.StringBuilder
+    [void]$out.AppendLine("SshTabs uses these libraries. Their licence texts follow the list.`r`n")
+    [void]$out.AppendLine("Ghostty (libghostty-vt)  -  MIT  -  https://github.com/ghostty-org/ghostty")
+    $list | ForEach-Object { [void]$out.AppendLine($_) }
+    $ghostty = Get-ChildItem 'third_party\ghostty-vt' -Recurse -File | Where-Object Name -match '^LICEN[CS]E'
+    foreach ($file in $ghostty) { $texts[[IO.File]::ReadAllText($file.FullName).Trim()] = @('Ghostty (libghostty-vt)') }
+    foreach ($e in $texts.GetEnumerator()) {
+        [void]$out.AppendLine("`r`n$('=' * 78)`r`n$($e.Value -join ', ')`r`n$('=' * 78)`r`n")
+        [void]$out.AppendLine($e.Key)
+    }
+    [IO.File]::WriteAllText((Join-Path $dist 'THIRD-PARTY-LICENSES.txt'), $out.ToString())
+    Write-Host "Ready: $dist"
+} finally { Pop-Location }

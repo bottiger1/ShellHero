@@ -7243,6 +7243,7 @@ dependencies = [
  "async-channel",
  "gpui-kit",
  "gpui_renderer_d3d11",
+ "log",
  "portable-pty",
  "raw-window-handle",
  "russh",

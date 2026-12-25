@@ -3,7 +3,7 @@
 use std::fs::{File, TryLockError};
 
 use gpui_kit::{App, Focusable as _, Bounds, WindowBounds, WindowOptions, component::Theme, prelude::*, px, size};
-use sshtabs::{dialogs, platform::{ask, tell}, shared::Shared, workspace::{self, Workspace}};
+use sshtabs::{dialogs, errors, platform::{ask, tell}, shared::Shared, workspace::{self, Workspace}};
 use sshtabs_core::store::{Drawing, Store, StoreError};
 
 /// Opens the saved data, offering the previous copy when a file is damaged.
@@ -52,6 +52,7 @@ fn only_copy() -> Option<File> {
 
 fn main() {
     let Some(_lock) = only_copy() else { return };
+    errors::start(&Store::default_dir());
     let Some(store) = open_store() else { return };
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(runtime) => runtime,

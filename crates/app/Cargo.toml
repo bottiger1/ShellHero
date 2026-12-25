@@ -8,9 +8,10 @@ publish.workspace = true
 sshtabs-core.workspace = true
 gpui-kit.workspace = true
 gpui_renderer_d3d11.workspace = true
+log = "0.4"
 raw-window-handle = "0.6"
 tokio.workspace = true
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 zeroize.workspace = true
 
 [dev-dependencies]

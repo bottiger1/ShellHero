@@ -1,4 +1,5 @@
 pub mod dialogs;
+pub mod errors;
 pub mod icons;
 pub mod platform;
 pub mod shared;
