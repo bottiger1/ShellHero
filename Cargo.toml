@@ -32,6 +32,8 @@ tempfile = "3"
 [patch.crates-io]
 # GPUI has no way to choose CPU drawing. See the "SshTabs change" notes in this copy.
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
+# GPUI on Windows woke at every screen refresh even when idle. This copy sleeps until asked.
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 
 [profile.dev.package."*"]
 opt-level = 2
