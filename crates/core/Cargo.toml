@@ -1,0 +1,9 @@
+[package]
+name = "sshtabs-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+libghostty-vt.workspace = true
+anyhow.workspace = true
