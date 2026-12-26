@@ -156,8 +156,9 @@ impl SettingsForm {
                 // These are changed in their own windows, which may have been used meanwhile.
                 let old = &store.settings;
                 let (rejected_methods, server_defaults) = (old.rejected_methods.clone(), old.server_defaults.clone());
-                let bookmarks = old.bookmarks.clone();
-                store.settings = Settings { rejected_methods, server_defaults, bookmarks, ..new };
+                let (bookmarks, file_list) = (old.bookmarks.clone(), old.file_list.clone());
+                let (collapsed, open_tabs) = (old.collapsed.clone(), old.open_tabs.clone());
+                store.settings = Settings { rejected_methods, server_defaults, bookmarks, file_list, collapsed, open_tabs, ..new };
                 themes.save(store);
             })
             .map_err(|e| (self.page, e))
@@ -344,6 +345,10 @@ impl Render for SettingsForm {
                 }))
             }
             SERVERS => column()
+                .child(row(
+                    "Reopen tabs",
+                    choices("restore", &["Off", "On"], self.settings.restore_tabs as usize, pick(|s, i| s.restore_tabs = i == 1)),
+                ))
                 .child(row(
                     "New servers",
                     line().child(Button::new("defaults").small().outline().label("Choose defaults...").on_click(

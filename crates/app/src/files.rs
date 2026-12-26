@@ -11,26 +11,26 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, Context, Div, Entity, ExternalPaths, FocusHandle, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, SharedString, Subscription, Task,
+    AnyElement, AnyWindowHandle, App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable as _, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, ScrollHandle,
+    SharedString, Subscription, Task,
     UniformListScrollHandle, Window,
     assets::IconName as Lucide,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
-        checkbox::Checkbox,
         input::{Input, InputEvent, InputState},
-        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         notification::Notification,
         progress::Progress,
         scroll::ScrollableElement as _,
         tooltip::Tooltip,
     },
-    div, prelude::*, px, uniform_list,
+    canvas, div, point, prelude::*, px, uniform_list,
 };
 use sshtabs_core::{
-    ssh::sftp::{self, Ask, Entry, Job, Kind, Listing, RemotePath, Saved, Source, State, Told},
-    store::new_id,
+    ssh::sftp::{self, Ask, Job, Kind, Listing, RemotePath, Saved, Source, State, Told},
+    store::{FileColumn, FileList, new_id},
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -38,12 +38,12 @@ use crate::{
     dialogs::{self, column, hint, line, problem},
     drag_out,
     editing::{self, Edit, version},
+    file_list::{COLUMNS, Cache, GAP, NARROWEST, extension, fit, label, sort, steps},
     platform::local_time,
     shared::{self, Shared},
 };
 
-/// The owner and permissions are left out of windows narrower than this.
-const WIDE: Pixels = px(800.);
+const ROW: f32 = 28.;
 
 /// Such as "1.2 MB".
 fn size(bytes: u64) -> String {
@@ -58,11 +58,6 @@ fn size(bytes: u64) -> String {
     if unit == 0 { format!("{bytes} {name}") } else { format!("{value:.1} {name}") }
 }
 
-/// Folders first, then by name.
-fn sort(entries: &mut [Entry]) {
-    entries.sort_by_cached_key(|e| (e.kind != Kind::Folder, e.name.to_lowercase(), e.path.clone()));
-}
-
 fn items(n: usize, one: &str) -> String {
     if n == 1 { one.to_owned() } else { format!("{n} items") }
 }
@@ -72,6 +67,27 @@ struct Pressed {
     at: Point<Pixels>,
     /// Selects only this one if nothing is dragged.
     alone: Option<RemotePath>,
+}
+
+/// Selecting what a frame drawn with the mouse touches.
+struct Band {
+    /// In the list, which can scroll meanwhile.
+    from: Point<Pixels>,
+    /// In the window.
+    mouse: Point<Pixels>,
+    drawn: bool,
+    /// What was selected before.
+    keep: HashSet<RemotePath>,
+    _scroll: Task<()>,
+}
+
+/// The edge of a column is being dragged.
+struct Resizing {
+    column: FileColumn,
+    from: Pixels,
+    width: f32,
+    widest: f32,
+    now: f32,
 }
 
 pub struct FilesView {
@@ -85,24 +101,47 @@ pub struct FilesView {
     problem: Option<String>,
     listing: Option<Listing>,
     /// The number of the listing being waited for.
-    waiting: Option<u64>,
+    waiting: Option<(u64, RemotePath)>,
+    /// Folders that were open before. The one shown is not in it.
+    cache: Cache,
+    /// Where to start, in a tab that is opened again.
+    pub first: Option<String>,
+    /// The folder shown is yet to be saved.
+    unsaved: bool,
+    /// Where it was before a folder from the cache was shown that is still being read.
+    back: Option<RemotePath>,
+    /// The order the listing is in.
+    order: (FileColumn, bool),
+    /// The columns that are drawn, and the room left for the name.
+    columns: (Vec<(FileColumn, f32)>, f32),
+    resizing: Option<Resizing>,
     tickets: u64,
     selected: HashSet<RemotePath>,
     jobs: Vec<Job>,
     edits: Vec<Edit>,
     /// Where files are while they are edited. Made when needed.
     folder: Option<PathBuf>,
+    /// Where a selection with Shift starts.
+    anchor: Option<RemotePath>,
+    /// The mouse button went down on a name, not beside it.
+    on_name: bool,
     pressed: Option<Pressed>,
+    band: Option<Band>,
     /// Drags that may still be copying.
     dragged: Vec<Arc<AtomicBool>>,
     path: Entity<InputState>,
+    /// The path is a text field, not steps to click.
+    typing: bool,
+    steps: ScrollHandle,
     scroll: UniformListScrollHandle,
     /// Shared with the tab.
     focus: FocusHandle,
     window: AnyWindowHandle,
     _typed: Subscription,
+    _settings: Subscription,
     _receive: Task<()>,
     _watch: Task<()>,
+    _remember: Task<()>,
 }
 
 impl FilesView {
@@ -115,20 +154,35 @@ impl FilesView {
             problem: None,
             listing: None,
             waiting: None,
+            cache: Cache::default(),
+            first: None,
+            unsaved: false,
+            back: None,
+            order: Default::default(),
+            columns: Default::default(),
+            resizing: None,
             tickets: 0,
             selected: HashSet::new(),
             jobs: Vec::new(),
             edits: Vec::new(),
             folder: None,
+            anchor: None,
+            on_name: false,
             pressed: None,
+            band: None,
             dragged: Vec::new(),
             path,
+            typing: false,
+            steps: ScrollHandle::new(),
             scroll: UniformListScrollHandle::new(),
             focus,
             window: window.window_handle(),
             _typed: typed,
+            // Bookmarks, the order and the columns, which another tab can change.
+            _settings: cx.observe_global::<Shared>(|_, cx| cx.notify()),
             _receive: Task::ready(()),
             _watch: Task::ready(()),
+            _remember: Task::ready(()),
         }
     }
 
@@ -142,6 +196,7 @@ impl FilesView {
                     Some(l) if sftp::shown(l.path.as_bytes()) == typed.as_str() => l.path.clone(),
                     _ => RemotePath::from(typed.trim()),
                 };
+                this.typing = false;
                 this.go(to, cx);
                 this.focus.focus(window, cx);
             }
@@ -156,6 +211,8 @@ impl FilesView {
         let text = self.path.read(cx).value();
         (self.path, self._typed) = Self::path_field(&text, window, cx);
         self.pressed = None;
+        self.band = None;
+        self.resizing = None;
         cx.notify();
     }
 
@@ -189,7 +246,11 @@ impl FilesView {
                 let _ = window.update(cx, |_, window, cx| this.update(cx, |this, cx| this.receive(message, window, cx)));
             }
         });
-        let path = self.listing.as_ref().map_or_else(|| RemotePath::from(""), |l| l.path.clone());
+        let last = || Shared::get(cx).store.server(&self.server).and_then(|s| s.last_folder.clone());
+        let path = match &self.listing {
+            Some(listing) => listing.path.clone(),
+            None => RemotePath::from(self.first.take().or_else(last).unwrap_or_default().as_str()),
+        };
         self.go(path, cx);
     }
 
@@ -197,6 +258,8 @@ impl FilesView {
         self.asks = None;
         self.source = None;
         self.waiting = None;
+        self.back = None;
+        self.cache.clear();
         self.problem = None;
         self._receive = Task::ready(());
         for job in self.jobs.iter_mut().filter(|j| !j.state.ended()) {
@@ -209,7 +272,8 @@ impl FilesView {
     }
 
     /// The tab is closed. Leaves nothing on this PC, except changes that are nowhere else.
-    pub fn end(&mut self) {
+    pub fn end(&mut self, cx: &mut Context<Self>) {
+        self.save_folder(cx);
         self._watch = Task::ready(());
         for mut edit in self.edits.drain(..) {
             edit.look(version(&edit.local));
@@ -224,28 +288,31 @@ impl FilesView {
     fn receive(&mut self, message: Told, window: &mut Window, cx: &mut Context<Self>) {
         match message {
             Told::Listed { ticket, result } => {
-                if self.waiting != Some(ticket) {
-                    return;
-                }
-                self.waiting = None;
+                let Some((_, asked)) = self.waiting.take_if(|(t, _)| *t == ticket) else { return };
+                let back = self.back.take();
                 match result {
-                    Ok(mut listing) => {
-                        sort(&mut listing.entries);
-                        if self.listing.as_ref().is_none_or(|l| l.path != listing.path) {
-                            self.scroll = UniformListScrollHandle::new();
-                        }
-                        let there: HashSet<_> = listing.entries.iter().map(|e| &e.path).collect();
-                        self.selected.retain(|p| there.contains(p));
-                        self.listing = Some(listing);
+                    Ok(listing) => {
+                        self.cache.leads(asked.clone(), &listing.path);
+                        // This one is newer.
+                        self.cache.take(&listing.path);
+                        self.show(listing);
+                        self.remember(cx);
                     }
-                    // The user's own folder does not have to exist.
-                    Err(_) if self.listing.is_none() && self.tickets == 1 => self.go(RemotePath::from("/"), cx),
-                    Err(e) if self.listing.is_none() => self.problem = Some(e),
-                    Err(e) => window.push_notification(Notification::error(e), cx),
-                }
-                if let Some(listing) = &self.listing {
-                    let shown = sftp::shown(listing.path.as_bytes());
-                    self.path.update(cx, |path, cx| path.set_value(shown, window, cx));
+                    // The folder of the last time may be gone, and the user's own does not have to exist.
+                    Err(_) if self.listing.is_none() && asked.as_bytes() != b"/" => {
+                        self.go(RemotePath::from(if asked.is_empty() { "/" } else { "" }), cx);
+                    }
+                    Err(e) => {
+                        if let Some(back) = back {
+                            self.listing = None;
+                            self.go(back, cx);
+                        }
+                        if self.listing.is_none() && self.waiting.is_none() {
+                            self.problem = Some(e);
+                        } else {
+                            window.push_notification(Notification::error(e), cx);
+                        }
+                    }
                 }
             }
             Told::Changed(result) => {
@@ -273,19 +340,64 @@ impl FilesView {
         if self.asks.is_none() {
             return;
         }
+        self.problem = None;
         self.tickets += 1;
-        self.waiting = Some(self.tickets);
-        self.ask(Ask::List { path, ticket: self.tickets });
+        self.waiting = Some((self.tickets, path.clone()));
+        self.ask(Ask::List { path: path.clone(), ticket: self.tickets });
+        // Shown as it was, until the answer is here.
+        if let Some(listing) = self.cache.take(&path) {
+            let from = self.listing.as_ref().map(|l| l.path.clone());
+            self.back = self.back.take().or(from);
+            self.show(listing);
+        }
         cx.notify();
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        // On the way to another folder, which is read fresh anyway.
-        if self.waiting.is_none()
-            && let Some(listing) = &self.listing
-        {
-            self.go(listing.path.clone(), cx);
+    fn show(&mut self, mut listing: Listing) {
+        sort(&mut listing.entries, self.order.0, self.order.1);
+        if self.listing.as_ref().is_none_or(|l| l.path != listing.path) {
+            self.scroll = UniformListScrollHandle::new();
+            self.steps.scroll_to_item(steps(&listing.path).len() - 1);
+            (self.pressed, self.band, self.anchor) = (None, None, None);
+            if let Some(old) = self.listing.take() {
+                self.cache.put(old);
+            }
         }
+        let there: HashSet<_> = listing.entries.iter().map(|e| &e.path).collect();
+        self.selected.retain(|p| there.contains(p));
+        self.listing = Some(listing);
+    }
+
+    /// Saves the folder in a moment, to not write for every click on the way.
+    fn remember(&mut self, cx: &mut Context<Self>) {
+        self.unsaved = true;
+        self._remember = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |this, cx| this.save_folder(cx));
+        });
+    }
+
+    fn save_folder(&mut self, cx: &mut Context<Self>) {
+        let here = self.here();
+        if !std::mem::take(&mut self.unsaved) || here.is_none() {
+            return;
+        }
+        if Shared::get(cx).store.server(&self.server).is_some_and(|s| s.last_folder != here) {
+            // Not worth a message. It is only a convenience.
+            let _ = Shared::change(cx, |store| {
+                store.servers.iter_mut().filter(|s| s.id == self.server).for_each(|s| s.last_folder = here.clone());
+            });
+        }
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        // One that is on its way may have been read before the change.
+        let path = match (&self.waiting, &self.listing) {
+            (Some((_, path)), _) => path.clone(),
+            (None, Some(listing)) => listing.path.clone(),
+            (None, None) => return,
+        };
+        self.go(path, cx);
     }
 
     // --- Editing
@@ -487,44 +599,146 @@ impl FilesView {
         });
     }
 
-    fn click(&mut self, i: usize, e: &MouseDownEvent, cx: &mut Context<Self>) {
-        let Some(entry) = self.listing.as_ref().and_then(|l| l.entries.get(i)).cloned() else { return };
-        self.pressed = None;
-        if e.click_count == 2 && !e.modifiers.control {
-            if entry.kind == Kind::Folder {
+    // --- Selecting
+
+    /// A point of the window, in the list.
+    fn in_list(&self, at: Point<Pixels>) -> Point<Pixels> {
+        let scroll = &self.scroll.0.borrow().base_handle;
+        at - scroll.bounds().origin - scroll.offset()
+    }
+
+    fn click(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let on_name = std::mem::take(&mut self.on_name);
+        let from = self.in_list(e.position);
+        let Some(listing) = &self.listing else { return };
+        let i = (f32::from(from.y) / ROW).floor() as usize;
+        let entry = listing.entries.get(i).cloned();
+        let (more, range) = (e.modifiers.control, e.modifiers.shift);
+        (self.pressed, self.band) = (None, None);
+        if e.click_count == 2 && !more && !range {
+            if let Some(entry) = entry.filter(|e| e.kind == Kind::Folder) {
                 self.go(entry.path, cx);
             }
             return;
         }
-        let selected = self.selected.contains(&entry.path);
-        if e.modifiers.control {
-            if !self.selected.remove(&entry.path) {
-                self.selected.insert(entry.path);
+        // Files are dragged by their names, and those that are selected together. Beside the name
+        // starts a frame.
+        let grab = on_name && !more && !range;
+        if !more && !range && !entry.as_ref().is_some_and(|e| grab && self.selected.contains(&e.path)) {
+            self.selected.clear();
+        }
+        if let Some(entry) = entry {
+            let start = self.anchor.as_ref().and_then(|a| listing.entries.iter().position(|e| e.path == *a));
+            if let (true, Some(start)) = (range, start) {
+                if !more {
+                    self.selected.clear();
+                }
+                self.selected.extend(listing.entries[start.min(i)..=start.max(i)].iter().map(|e| e.path.clone()));
+            } else {
+                self.anchor = Some(entry.path.clone());
+                if !(more && self.selected.remove(&entry.path)) {
+                    self.selected.insert(entry.path.clone());
+                }
+                if grab {
+                    self.pressed = Some(Pressed { at: e.position, alone: Some(entry.path) });
+                }
             }
-        } else {
-            // Those that are selected may be dragged together.
-            self.pressed = Some(Pressed { at: e.position, alone: selected.then(|| entry.path.clone()) });
-            if !selected {
-                self.selected = HashSet::from([entry.path]);
-            }
+        }
+        if self.pressed.is_none() {
+            // A frame of its own starts empty.
+            let keep = if more || range { self.selected.clone() } else { HashSet::new() };
+            self.band = Some(Band { from, mouse: e.position, drawn: false, keep, _scroll: Task::ready(()) });
         }
         cx.notify();
     }
 
-    fn released(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Pressed { alone: Some(path), .. }) = self.pressed.take() {
-            self.selected = HashSet::from([path]);
-            cx.notify();
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected = self.listing.iter().flat_map(|l| &l.entries).map(|e| e.path.clone()).collect();
+        cx.notify();
+    }
+
+    /// Selects what the frame touches now.
+    fn draw_band(&mut self, cx: &mut Context<Self>) {
+        let Some(mouse) = self.band.as_ref().map(|b| b.mouse) else { return };
+        let to = self.in_list(mouse).y;
+        let (Some(band), Some(listing)) = (&self.band, &self.listing) else { return };
+        let row = |y: Pixels| (f32::from(y) / ROW).max(0.) as usize;
+        let count = listing.entries.len();
+        let (first, last) = (row(band.from.y.min(to)).min(count), (row(band.from.y.max(to)) + 1).min(count));
+        self.selected = band.keep.iter().cloned().chain(listing.entries[first..last].iter().map(|e| e.path.clone())).collect();
+        cx.notify();
+    }
+
+    /// Scrolls while the frame is drawn beyond the list.
+    fn scroll_band(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(40)).await;
+                let going = this.update(cx, |this, cx| {
+                    let Some(mouse) = this.band.as_ref().filter(|b| b.drawn).map(|b| b.mouse) else { return false };
+                    let handle = this.scroll.0.borrow().base_handle.clone();
+                    let (area, offset) = (handle.bounds(), handle.offset());
+                    let step = if mouse.y < area.top() {
+                        px(ROW)
+                    } else if mouse.y > area.bottom() {
+                        px(-ROW)
+                    } else {
+                        return true;
+                    };
+                    let y = (offset.y + step).clamp(-handle.max_offset().y, px(0.));
+                    if y != offset.y {
+                        handle.set_offset(point(offset.x, y));
+                        this.draw_band(cx);
+                    }
+                    true
+                });
+                if !matches!(going, Ok(true)) {
+                    return;
+                }
+            }
+        });
+        if let Some(band) = &mut self.band {
+            band._scroll = task;
         }
     }
 
-    /// Drags what is selected, once the mouse has moved far enough.
-    fn moved(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(pressed) = &self.pressed else { return };
+    fn released(&mut self, cx: &mut Context<Self>) {
+        if let Some(Pressed { alone: Some(path), .. }) = self.pressed.take() {
+            self.selected = HashSet::from([path]);
+        }
+        self.band = None;
+        if let Some(Resizing { column, now, .. }) = self.resizing.take() {
+            self.change_list(cx, |list| {
+                list.widths.insert(column, now);
+            });
+        }
+        cx.notify();
+    }
+
+    /// The mouse moved with something going on, anywhere.
+    fn moved(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         if e.pressed_button != Some(MouseButton::Left) {
+            // Let go where this window did not hear of it.
             self.pressed = None;
+            return self.released(cx);
+        }
+        if let Some(r) = &mut self.resizing {
+            // The right edge stays where it is.
+            r.now = (r.width + f32::from(r.from - e.position.x)).clamp(NARROWEST, r.widest);
+            return cx.notify();
+        }
+        if let Some(band) = &mut self.band {
+            let start = !band.drawn && (e.position - band.mouse).magnitude() >= 5.;
+            if band.drawn || start {
+                (band.mouse, band.drawn) = (e.position, true);
+                self.draw_band(cx);
+            }
+            if start {
+                self.scroll_band(cx);
+            }
             return;
         }
+        let Some(pressed) = &self.pressed else { return };
         if (e.position - pressed.at).magnitude() < 5. {
             return;
         }
@@ -565,26 +779,166 @@ impl FilesView {
         ))
     }
 
+    // --- Order and columns
+
+    fn change_list(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut FileList)) {
+        if let Err(e) = Shared::change(cx, |store| f(&mut store.settings.file_list)) {
+            crate::alert(&e, cx);
+        }
+    }
+
+    fn sort_by(&self, column: FileColumn, cx: &mut Context<Self>) {
+        self.change_list(cx, |list| {
+            // The largest and the newest are what one looks for.
+            let first = matches!(column, FileColumn::Size | FileColumn::Modified);
+            list.descending = if list.sort == column { !list.descending } else { first };
+            list.sort = column;
+        });
+    }
+
+    fn list_menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
+        let list = &Shared::settings(cx).file_list;
+        let menu = [FileColumn::Name].into_iter().chain(COLUMNS).fold(menu.label("Sort by"), |menu, column| {
+            let this = this.clone();
+            menu.item(PopupMenuItem::new(label(column)).checked(list.sort == column).on_click(move |_, _, cx| {
+                this.update(cx, |this, cx| this.sort_by(column, cx));
+            }))
+        });
+        COLUMNS.into_iter().fold(menu.separator().label("Columns"), |menu, column| {
+            let (this, shown) = (this.clone(), !list.hidden.contains(&column));
+            menu.item(PopupMenuItem::new(label(column)).checked(shown).on_click(move |_, _, cx| {
+                this.update(cx, |this, cx| {
+                    this.change_list(cx, |list| {
+                        list.hidden.retain(|c| *c != column);
+                        if shown {
+                            list.hidden.push(column);
+                        }
+                    });
+                });
+            }))
+        })
+    }
+
+    fn render_heading(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (sorted, descending) = self.order;
+        let title = |column: FileColumn, cx: &mut Context<Self>| {
+            let arrow = if descending { Lucide::ArrowDown } else { Lucide::ArrowUp };
+            line()
+                .id(("sort", column as usize))
+                .h_full()
+                .w_full()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|s| s.text_color(cx.theme().foreground))
+                .when(column == FileColumn::Size, |title| title.justify_end())
+                .child(div().min_w_0().truncate().child(label(column)))
+                .when(sorted == column, |title| title.child(Icon::new(arrow).xsmall().flex_none()))
+                .on_click(cx.listener(move |this, _, _, cx| this.sort_by(column, cx)))
+        };
+        let line_color = cx.theme().border;
+        let spare = self.columns.1;
+        let mut heading = cells(title(FileColumn::Name, cx));
+        for &(column, width) in &self.columns.0 {
+            let edge = div()
+                .id(("edge", column as usize))
+                .absolute()
+                .left(px(-GAP))
+                .top_0()
+                .w(px(GAP))
+                .h_full()
+                .flex()
+                .justify_center()
+                .items_center()
+                .cursor_col_resize()
+                .child(div().w(px(1.)).h(px(16.)).bg(line_color))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if e.click_count == 2 {
+                            this.change_list(cx, |list| {
+                                list.widths.remove(&column);
+                            });
+                        } else {
+                            let widest = (width + spare).max(NARROWEST);
+                            this.resizing = Some(Resizing { column, from: e.position.x, width, widest, now: width });
+                        }
+                        cx.notify();
+                    }),
+                );
+            heading = heading.child(
+                div().relative().w(px(width)).h_full().flex_none().child(title(column, cx)).child(edge),
+            );
+        }
+        let this = cx.entity();
+        heading
+            .id("heading")
+            .flex_none()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .border_b_1()
+            .border_color(line_color)
+            .context_menu(move |menu, _, cx| Self::list_menu(&this, menu, cx))
+    }
+
     // --- Drawing
+
+    fn edit_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.typing = !self.typing;
+        if let Some(listing) = self.listing.as_ref().filter(|_| self.typing) {
+            let shown = sftp::shown(listing.path.as_bytes());
+            self.path.update(cx, |path, cx| path.set_value(shown, window, cx));
+        }
+        // After this click, which would take the focus.
+        let focus = if self.typing { self.path.focus_handle(cx) } else { self.focus.clone() };
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        cx.notify();
+    }
+
+    /// The path, with every folder on the way to click.
+    fn render_path(&self, cx: &mut Context<Self>) -> Div {
+        let ready = self.ready();
+        let edit = Button::new("edit-path").small().ghost().icon(Lucide::Pencil).tooltip("Edit path").disabled(!ready);
+        let edit = edit.selected(self.typing).on_click(cx.listener(|this, _, window, cx| this.edit_path(window, cx)));
+        let bar = line().flex_1().min_w(px(240.)).gap_1();
+        if self.typing {
+            let field = div().flex_1().min_w_0().child(Input::new(&self.path).small().disabled(!ready)).on_key_down(
+                cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "escape" {
+                        this.edit_path(window, cx);
+                    }
+                }),
+            );
+            return bar.child(field).child(edit);
+        }
+        let steps = self.listing.as_ref().map(|l| steps(&l.path)).unwrap_or_default();
+        let steps = steps.into_iter().enumerate().map(|(i, (name, to))| {
+            line()
+                .flex_none()
+                .gap_0()
+                .when(i > 1, |step| step.child(hint("/", cx)))
+                .child(Button::new(("step", i)).small().ghost().label(name).disabled(!ready).on_click(
+                    cx.listener(move |this, _, _, cx| this.go(to.clone(), cx)),
+                ))
+        });
+        let steps = div().id("steps").min_w_0().flex().items_center().overflow_x_scroll().track_scroll(&self.steps).children(steps);
+        bar.child(steps).child(edit.flex_none())
+    }
 
     fn render_top(&self, cx: &mut Context<Self>) -> Div {
         let ready = self.ready();
-        let at_top = self.listing.as_ref().is_none_or(|l| l.path.as_bytes() == b"/");
         let chosen: Vec<_> = self.selected.iter().cloned().collect();
         let count = |label: &str| if chosen.is_empty() { label.to_owned() } else { format!("{label} ({})", chosen.len()) };
         let (from, gone, this) = (chosen.clone(), chosen.clone(), cx.entity());
-        line()
-            .child(Button::new("up").small().ghost().icon(Lucide::ArrowUp).tooltip("Up").disabled(!ready || at_top).on_click(
-                cx.listener(|this, _, _, cx| {
-                    if let Some(listing) = &this.listing {
-                        this.go(sftp::parent(&listing.path), cx);
-                    }
-                }),
-            ))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.path).small().disabled(!ready)))
+        let list = cx.entity();
+        let buttons = line()
+            .flex_none()
             .child(self.render_bookmarks(cx))
             .child(Button::new("reload").small().ghost().icon(Lucide::RefreshCw).tooltip("Refresh").disabled(!ready).on_click(
                 cx.listener(|this, _, _, cx| this.reload(cx)),
+            ))
+            .child(Button::new("columns").small().ghost().icon(Lucide::Columns3).tooltip("Order and columns").dropdown_menu(
+                move |menu, _, cx| Self::list_menu(&list, menu, cx),
             ))
             .child(Button::new("folder").small().outline().icon(Lucide::FolderPlus).label("New folder").disabled(!ready).on_click(
                 cx.listener(|this, _, window, cx| this.ask_name(("New folder", "Create"), "", window, cx, Ask::MakeFolder)),
@@ -602,22 +956,26 @@ impl FilesView {
                 ),
             )
             .child(
-                Button::new("download").small().outline().icon(Lucide::Download).label(count("Download")).disabled(!ready || chosen.is_empty())
+                Button::new("download").min_w(px(134.)).small().outline().icon(Lucide::Download).label(count("Download")).disabled(!ready || chosen.is_empty())
                     .on_click(cx.listener(move |this, _, window, cx| this.download(from.clone(), window, cx))),
             )
             .child(
-                Button::new("delete").small().danger().label(count("Delete")).disabled(!ready || chosen.is_empty())
+                Button::new("delete").min_w(px(92.)).small().danger().label(count("Delete")).disabled(!ready || chosen.is_empty())
                     .on_click(cx.listener(move |this, _, window, cx| this.delete(gone.clone(), window, cx))),
-            )
+            );
+        // The buttons have room for a number, or choosing files could move the list. In a narrow
+        // window they are below the path.
+        line().flex_wrap().child(self.render_path(cx)).child(buttons)
     }
 
-    fn render_row(&self, i: usize, wide: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(entry) = self.listing.as_ref().and_then(|l| l.entries.get(i)) else { return div().into_any_element() };
         let selected = self.selected.contains(&entry.path);
         let icon = if entry.kind == Kind::Folder { Lucide::Folder } else { Lucide::File };
-        let (pick, menu, target) = (entry.path.clone(), cx.entity(), entry.clone());
+        let (menu, target) = (cx.entity(), entry.clone());
         let name = line()
             .min_w_0()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.on_name = true))
             .child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
             .child(div().min_w_0().truncate().child(entry.name.clone()))
             .when(entry.link, |name| {
@@ -636,32 +994,27 @@ impl FilesView {
             });
         let folder = (entry.kind == Kind::Folder && self.asks.is_some()).then(|| entry.path.clone());
         let color = cx.theme().primary;
-        let shown = Columns {
-            size: if entry.kind == Kind::File { size(entry.size).into() } else { SharedString::default() },
-            permissions: entry.permissions.clone().into(),
-            owner: entry.owner.clone().into(),
-            modified: entry.modified.and_then(local_time).unwrap_or_default().into(),
-        };
-        cells(
-            Checkbox::new(("pick", i)).checked(selected).on_click(cx.listener(move |this, on, _, cx| {
-                if *on {
-                    this.selected.insert(pick.clone());
-                } else {
-                    this.selected.remove(&pick);
-                }
-                cx.notify();
-            })),
-            columns(name, shown, wide)
-                .id(("name", i))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, e, _, cx| this.click(i, e, cx))),
-        )
+        let row = cells(name);
+        self.columns.0.iter().fold(row, |row, &(column, width)| {
+            let text: SharedString = match column {
+                FileColumn::Name => SharedString::default(),
+                FileColumn::Extension => extension(entry).to_owned().into(),
+                FileColumn::Size if entry.kind == Kind::File => size(entry.size).into(),
+                FileColumn::Size => SharedString::default(),
+                FileColumn::Permissions => entry.permissions.clone().into(),
+                FileColumn::Owner => entry.owner.clone().into(),
+                FileColumn::Modified => entry.modified.and_then(local_time).unwrap_or_default().into(),
+            };
+            let cell = div().w(px(width)).flex_none().truncate().child(text);
+            row.child(cell.when(column == FileColumn::Size, |cell| cell.text_right()))
+        })
         .id(("file", i))
         .when_some(folder, |row, folder| {
             row.drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(color.opacity(0.35))).on_drop(cx.listener(
                 move |this, paths: &ExternalPaths, _, _| this.upload(paths.paths().to_vec(), Some(folder.clone())),
             ))
         })
-        .when(selected, |row| row.bg(cx.theme().list_active))
+        .when(selected, |row| row.bg(color.opacity(0.22)))
         .when(!selected, |row| row.hover(|s| s.bg(cx.theme().list_hover)))
         .context_menu(move |popup, _, cx| {
             let this = menu.read(cx);
@@ -821,6 +1174,25 @@ impl FilesView {
     }
 }
 
+/// Hears the mouse everywhere, also beyond the window while a button is held.
+fn follow_mouse(this: &Entity<FilesView>) -> impl IntoElement + use<> {
+    let (moved, released) = (this.clone(), this.clone());
+    canvas(|_, _, _| (), move |_, _, window, _| {
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+            if phase.capture() {
+                moved.update(cx, |this, cx| this.moved(e, cx));
+            }
+        });
+        window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+            if phase.capture() && e.button == MouseButton::Left {
+                released.update(cx, |this, cx| this.released(cx));
+            }
+        });
+    })
+    .absolute()
+    .size_0()
+}
+
 /// Starts the chosen editor with a file.
 fn launch(file: &Path, window: &mut Window, cx: &mut App) {
     let Some(editor) = Shared::settings(cx).editor.clone() else { return };
@@ -839,60 +1211,56 @@ fn forget(edit: &Edit) {
     }
 }
 
-/// What is shown beside a name.
-struct Columns {
-    size: SharedString,
-    permissions: SharedString,
-    owner: SharedString,
-    modified: SharedString,
-}
-
 /// The heading and every row.
-fn cells(first: impl IntoElement, rest: impl IntoElement) -> Div {
-    line().h(px(28.)).w_full().px_2().gap_3().child(div().w(px(20.)).flex_none().child(first)).child(rest)
-}
-
-fn columns(name: impl IntoElement, shown: Columns, wide: bool) -> Div {
-    line()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .gap_3()
-        .child(div().flex_1().min_w_0().child(name))
-        .child(div().w(px(80.)).flex_none().text_right().child(shown.size))
-        .when(wide, |line| {
-            line.child(div().w(px(100.)).flex_none().child(shown.permissions))
-                .child(div().w(px(130.)).flex_none().truncate().child(shown.owner))
-        })
-        // Room for the scrollbar too.
-        .child(div().w(px(150.)).flex_none().child(shown.modified))
+fn cells(name: impl IntoElement) -> Div {
+    line().h(px(ROW)).w_full().px_2().gap(px(GAP)).child(line().flex_1().min_w_0().h_full().child(name))
 }
 
 impl Render for FilesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let wide = window.viewport_size().width >= WIDE;
-        let page = column().id("files").track_focus(&self.focus).size_full().p_2().gap_2().child(self.render_top(cx));
+        let mut wanted = Shared::settings(cx).file_list.clone();
+        if let Some(r) = &self.resizing {
+            wanted.widths.insert(r.column, r.now);
+        }
+        // Without the space at the sides.
+        self.columns = fit(&wanted, f32::from(window.viewport_size().width) - 32.);
+        if self.order != (wanted.sort, wanted.descending) {
+            self.order = (wanted.sort, wanted.descending);
+            if let Some(listing) = &mut self.listing {
+                sort(&mut listing.entries, wanted.sort, wanted.descending);
+            }
+        }
+        let page = column().id("files").relative().track_focus(&self.focus).size_full().p_2().gap_2();
+        let page = page.on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+            if e.keystroke.key == "a" && e.keystroke.modifiers.control && this.focus.is_focused(window) {
+                this.select_all(cx);
+            }
+        }));
+        let page = page.child(self.render_top(cx));
+        let page = page.when(self.resizing.is_some(), |page| page.cursor_col_resize());
+        let page = page.when(self.pressed.is_some() || self.band.is_some() || self.resizing.is_some(), |page| {
+            page.child(follow_mouse(&cx.entity()))
+        });
         let count = self.listing.as_ref().map_or(0, |l| l.entries.len());
-        let every = count > 0 && self.selected.len() == count;
-        let heading = cells(
-            Checkbox::new("every").checked(every).disabled(count == 0).on_click(cx.listener(|this, on, _, cx| {
-                let all = this.listing.iter().flat_map(|l| &l.entries).map(|e| e.path.clone());
-                this.selected = if *on { all.collect() } else { HashSet::new() };
-                cx.notify();
-            })),
-            columns(
-                "Name",
-                Columns { size: "Size".into(), permissions: "Permissions".into(), owner: "Owner".into(), modified: "Modified".into() },
-                wide,
-            ),
-        )
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .border_b_1()
-        .border_color(cx.theme().border);
+        let heading = self.render_heading(cx);
+        let frame = self.band.as_ref().filter(|b| b.drawn).map(|band| {
+            let shift = self.scroll.0.borrow().base_handle.offset();
+            let to = self.in_list(band.mouse);
+            let (color, from) = (cx.theme().primary, band.from.min(&to) + shift);
+            let size = band.from.max(&to) - band.from.min(&to);
+            div()
+                .absolute()
+                .left(from.x)
+                .top(from.y)
+                .w(size.x)
+                .h(size.y)
+                .border_1()
+                .border_color(color.opacity(0.6))
+                .bg(color.opacity(0.1))
+        });
         let this = cx.entity();
         let list = uniform_list("files", count, move |range, _, cx| {
-            range.map(|i| this.update(cx, |this, cx| this.render_row(i, wide, cx))).collect()
+            range.map(|i| this.update(cx, |this, cx| this.render_row(i, cx))).collect()
         })
         .track_scroll(&self.scroll)
         .size_full();
@@ -902,15 +1270,23 @@ impl Render for FilesView {
             .flex_1()
             .min_h_0()
             .flex()
-            .flex_col()
-            .on_mouse_move(cx.listener(Self::moved))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::released));
+            .flex_col();
         let area = match (&self.problem, count) {
             (Some(why), _) => area.child(problem(why.clone(), cx).px_2()),
             (None, 0) => area.child(heading).child(hint(if self.waiting.is_some() { "Opening..." } else if self.listing.is_some() { "This folder is empty." } else { "" }, cx).p_2()),
             _ => area
                 .child(heading)
-                .child(div().relative().flex_1().min_h_0().text_sm().child(list).vertical_scrollbar(&self.scroll)),
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .text_sm()
+                        .child(div().size_full().child(list).on_mouse_down(MouseButton::Left, cx.listener(Self::click)))
+                        .children(frame)
+                        .vertical_scrollbar(&self.scroll),
+                ),
         };
         let color = cx.theme().primary;
         let area = area.when(self.asks.is_some() && self.listing.is_some(), |area| {
@@ -929,23 +1305,5 @@ mod tests {
     fn sizes_are_short() {
         let shown = [0, 1023, 1024, 1_048_575, 5_400_000, 3 << 40].map(size);
         assert_eq!(shown, ["0 bytes", "1023 bytes", "1.0 KB", "1.0 MB", "5.1 MB", "3.0 TB"]);
-    }
-
-    #[test]
-    fn folders_come_first() {
-        let entry = |name: &str, kind| Entry {
-            path: name.into(),
-            name: name.into(),
-            kind,
-            link: false,
-            broken: false,
-            size: 0,
-            modified: None,
-            permissions: String::new(),
-            owner: String::new(),
-        };
-        let mut all = [entry("b", Kind::File), entry("A", Kind::File), entry("z", Kind::Folder), entry("C", Kind::Folder)];
-        sort(&mut all);
-        assert_eq!(all.map(|e| e.name), ["C", "z", "A", "b"]);
     }
 }

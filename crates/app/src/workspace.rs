@@ -18,7 +18,7 @@ use gpui_kit::{
     },
     div, point, prelude::*, px, relative, size,
 };
-use sshtabs_core::store::{Server, clean_folder, new_id};
+use sshtabs_core::store::{SavedTab, Server, TabKind, clean_folder, new_id};
 
 use crate::{
     dialogs::{self, line, master::Unlock}, host_keys::HostKeys, key_list::{self, KeyList}, look, overview, platform,
@@ -84,6 +84,9 @@ pub struct Workspace {
     search: Entity<InputState>,
     tree: Entity<TreeState>,
     closed_folders: HashSet<SharedString>,
+    /// The tabs of the last time are opened after the master password.
+    restoring: bool,
+    _remember: Task<()>,
     focus: FocusHandle,
     /// Shown in the status line until the task ends.
     notice: Option<(SharedString, Task<()>)>,
@@ -220,6 +223,25 @@ fn save(cx: &mut App, f: impl FnOnce(&mut sshtabs_core::store::Store)) {
     }
 }
 
+/// Saves the tabs of all windows.
+fn remember_tabs(cx: &mut App) {
+    let windows = cx.try_global::<Windows>().map(|w| w.0.as_slice()).unwrap_or_default();
+    let windows: Vec<_> = windows.iter().filter_map(|w| w.1.upgrade()).collect();
+    // Otherwise the last window is closing, which saves them itself.
+    if !windows.is_empty() && !windows.iter().any(|w| w.read(cx).restoring) {
+        save_tabs(windows.iter().enumerate().flat_map(|(i, w)| w.read(cx).saved_tabs(i == 0, cx)).collect(), cx);
+    }
+}
+
+fn save_tabs(tabs: Vec<SavedTab>, cx: &mut App) {
+    let settings = Shared::settings(cx);
+    let tabs = if settings.restore_tabs { tabs } else { Vec::new() };
+    if settings.open_tabs != tabs {
+        // Not worth a message. It is only a convenience.
+        let _ = Shared::change(cx, |store| store.settings.open_tabs = tabs);
+    }
+}
+
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
@@ -229,6 +251,9 @@ impl Workspace {
                 Unlock::new(window, cx, move |window, cx| {
                     let _ = this.update(cx, |this, cx| {
                         this.unlock = None;
+                        if this.restoring {
+                            this.restore(window, cx);
+                        }
                         this.select(this.active, window, cx);
                     });
                 })
@@ -248,10 +273,12 @@ impl Workspace {
                         TreeEvent::Expanded(id) => this.closed_folders.remove(id),
                         TreeEvent::Collapsed(id) => this.closed_folders.insert(id.clone()),
                     };
+                    this.save_closed(cx);
                 }
             }),
             cx.observe_global::<Shared>(|this, cx| {
                 this.fill_tree(cx);
+                this.remember(cx);
                 cx.notify();
             }),
             cx.observe_global::<Notice>(|this, cx| {
@@ -273,7 +300,16 @@ impl Workspace {
                 }
             }),
         ];
-        cx.on_release(|this, cx| {
+        let id = cx.entity_id();
+        cx.on_release(move |this, cx| {
+            // The tabs of the last window are those to open next time.
+            if others(id, cx).is_empty() {
+                if !this.restoring {
+                    save_tabs(this.saved_tabs(true, cx), cx);
+                }
+            } else {
+                remember_tabs(cx);
+            }
             for view in this.terminals() {
                 view.update(cx, |view, cx| view.end(cx));
             }
@@ -326,7 +362,9 @@ impl Workspace {
             show_tunnels: false,
             search,
             tree,
-            closed_folders: HashSet::new(),
+            closed_folders: Shared::settings(cx).collapsed.iter().map(|f| format!("f:{f}").into()).collect(),
+            restoring: false,
+            _remember: Task::ready(()),
             focus: cx.focus_handle(),
             notice: None,
             unlock,
@@ -335,6 +373,78 @@ impl Workspace {
         this.fill_tree(cx);
         this.select(0, window, cx);
         this
+    }
+
+    fn save_closed(&self, cx: &mut Context<Self>) {
+        let mut collapsed: Vec<_> = self.closed_folders.iter().filter_map(|id| Some(id.strip_prefix("f:")?.to_owned())).collect();
+        collapsed.sort();
+        save(cx, |store| store.settings.collapsed = collapsed);
+    }
+
+    /// Opens the tabs of the last time, if that is wanted.
+    pub fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restoring = self.unlock.is_some();
+        let settings = Shared::settings(cx);
+        if self.restoring || !settings.restore_tabs {
+            return;
+        }
+        let mut active = 0;
+        for tab in settings.open_tabs.clone() {
+            match tab.kind {
+                TabKind::Terminal | TabKind::Files => {
+                    let Some(server) = Shared::get(cx).store.server(&tab.server).cloned() else { continue };
+                    let view = cx.new(|cx| TabView::new(server, tab.kind == TabKind::Files, window, cx));
+                    view.update(cx, |view, cx| {
+                        view.name = tab.name;
+                        if let Some(files) = &view.files {
+                            files.update(cx, |files, _| files.first = tab.folder);
+                        }
+                    });
+                    self.add(view, window, cx);
+                }
+                TabKind::Tunnels => self.open_tunnels(window, cx),
+                TabKind::Keys => self.open_keys(window, cx),
+                TabKind::HostKeys => self.open_host_keys(window, cx),
+            }
+            if tab.active {
+                active = self.active;
+            }
+        }
+        self.select(active, window, cx);
+    }
+
+    /// The tabs to open next time. Addresses that are not saved are left out.
+    fn saved_tabs(&self, main: bool, cx: &App) -> Vec<SavedTab> {
+        let saved = |(i, tab): (usize, &OpenTab)| {
+            let active = main && i == self.active;
+            let kind = match tab {
+                OpenTab::Terminal { view, .. } => {
+                    let view = view.read(cx);
+                    Shared::get(cx).store.server(&view.server.id)?;
+                    return Some(SavedTab {
+                        kind: if view.files.is_some() { TabKind::Files } else { TabKind::Terminal },
+                        server: view.server.id.clone(),
+                        name: view.name.clone(),
+                        folder: view.files.as_ref().and_then(|f| f.read(cx).here()),
+                        active,
+                    });
+                }
+                OpenTab::Servers => return None,
+                OpenTab::Tunnels => TabKind::Tunnels,
+                OpenTab::Keys(_) => TabKind::Keys,
+                OpenTab::HostKeys(_) => TabKind::HostKeys,
+            };
+            Some(SavedTab { kind, active, ..Default::default() })
+        };
+        self.tabs.iter().enumerate().filter_map(saved).collect()
+    }
+
+    /// Saves the open tabs in a moment.
+    fn remember(&mut self, cx: &mut Context<Self>) {
+        self._remember = cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            cx.update(remember_tabs);
+        });
     }
 
     fn fill_tree(&mut self, cx: &mut Context<Self>) {
@@ -440,6 +550,7 @@ impl Workspace {
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = index.min(self.tabs.len().saturating_sub(1));
+        self.remember(cx);
         match self.tabs.get(self.active) {
             Some(OpenTab::Terminal { view, .. }) => {
                 window.set_window_title(&format!("{} - SshTabs", view.read(cx).title()));
@@ -923,6 +1034,7 @@ impl Workspace {
                         _ => id,
                     })
                     .collect();
+                self.save_closed(cx);
             }
             Err(e) => crate::alert(&e, cx),
         }

@@ -2,6 +2,7 @@ pub mod dialogs;
 pub mod drag_out;
 pub mod editing;
 pub mod errors;
+pub mod file_list;
 pub mod files;
 pub mod host_keys;
 pub mod icons;

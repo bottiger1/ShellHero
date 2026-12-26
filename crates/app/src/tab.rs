@@ -319,7 +319,7 @@ impl TabView {
         self._receive = Task::ready(());
         self.closed(End { kind: EndKind::Normal, message: "Closed.".into() }, cx);
         if let Some(files) = &self.files {
-            files.update(cx, |files, _| files.end());
+            files.update(cx, |files, cx| files.end(cx));
         }
     }
 

@@ -86,7 +86,8 @@ fn main() {
         gpui_kit::init(cx);
         workspace::init(cx);
         cx.set_global(Shared { store, runtime: handle, zoom: 0. });
-        workspace::open_window(Bounds::centered(None, workspace::WINDOW, cx), None, cx, |_, window, cx| {
+        workspace::open_window(Bounds::centered(None, workspace::WINDOW, cx), None, cx, |workspace, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.restore(window, cx));
             if !Shared::settings(cx).import_offered {
                 window.defer(cx, |window, cx| {
                     let offer = Shared::get(cx).store.servers.is_empty() && dialogs::import::available();

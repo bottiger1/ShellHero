@@ -6,6 +6,7 @@ mod secret;
 mod theme;
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -111,6 +112,8 @@ pub struct Server {
     pub tunnels: Vec<Tunnel>,
     /// Folders on the server to come back to.
     pub bookmarks: Vec<String>,
+    /// The folder that was open last.
+    pub last_folder: Option<String>,
     pub proxy: Option<Proxy>,
     /// `None` uses the global setting.
     pub post_quantum: Option<PqMode>,
@@ -135,6 +138,7 @@ impl Default for Server {
             use_key: true,
             tunnels: Vec::new(),
             bookmarks: Vec::new(),
+            last_folder: None,
             proxy: None,
             post_quantum: None,
             extra: Map::new(),
@@ -154,6 +158,58 @@ pub enum Drawing {
     #[default]
     Automatic,
     Cpu,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileColumn {
+    #[default]
+    Name,
+    Extension,
+    Size,
+    Permissions,
+    Owner,
+    Modified,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabKind {
+    #[default]
+    Terminal,
+    Files,
+    Tunnels,
+    Keys,
+    HostKeys,
+}
+
+/// A tab to open again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedTab {
+    pub kind: TabKind,
+    /// The id of the saved server, for a terminal and for files.
+    pub server: String,
+    pub name: Option<String>,
+    pub folder: Option<String>,
+    pub active: bool,
+}
+
+/// How the files of a server are listed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileList {
+    pub sort: FileColumn,
+    pub descending: bool,
+    pub hidden: Vec<FileColumn>,
+    /// Only of columns that were resized.
+    pub widths: BTreeMap<FileColumn, f32>,
+}
+
+impl Default for FileList {
+    fn default() -> Self {
+        Self { sort: FileColumn::Name, descending: false, hidden: vec![FileColumn::Extension], widths: BTreeMap::new() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -183,6 +239,12 @@ pub struct Settings {
     pub editor: Option<PathBuf>,
     /// Folders to come back to on any server.
     pub bookmarks: Vec<String>,
+    pub file_list: FileList,
+    /// Folders of the list of servers that are closed.
+    pub collapsed: Vec<String>,
+    /// Opens the tabs of the last time again.
+    pub restore_tabs: bool,
+    pub open_tabs: Vec<SavedTab>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -207,6 +269,10 @@ impl Default for Settings {
             import_offered: false,
             editor: None,
             bookmarks: Vec::new(),
+            file_list: FileList::default(),
+            collapsed: Vec::new(),
+            restore_tabs: false,
+            open_tabs: Vec::new(),
             extra: Map::new(),
         }
     }
@@ -624,7 +690,11 @@ impl Store {
     /// Adds the server, or replaces the one with the same id.
     pub fn put_server(&mut self, server: Server) {
         match self.servers.iter_mut().find(|s| s.id == server.id) {
-            Some(old) => *old = server,
+            // Both are kept by the files tabs, which may have changed them since `server` was read.
+            Some(old) => {
+                let (bookmarks, last_folder) = (std::mem::take(&mut old.bookmarks), old.last_folder.take());
+                *old = Server { bookmarks, last_folder, ..server };
+            }
             None => self.servers.push(server),
         }
     }
