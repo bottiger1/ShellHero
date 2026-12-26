@@ -156,7 +156,8 @@ impl SettingsForm {
                 // These are changed in their own windows, which may have been used meanwhile.
                 let old = &store.settings;
                 let (rejected_methods, server_defaults) = (old.rejected_methods.clone(), old.server_defaults.clone());
-                store.settings = Settings { rejected_methods, server_defaults, ..new };
+                let bookmarks = old.bookmarks.clone();
+                store.settings = Settings { rejected_methods, server_defaults, bookmarks, ..new };
                 themes.save(store);
             })
             .map_err(|e| (self.page, e))

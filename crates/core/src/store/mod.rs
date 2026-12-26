@@ -181,6 +181,8 @@ pub struct Settings {
     pub import_offered: bool,
     /// The program that opens files of a server.
     pub editor: Option<PathBuf>,
+    /// Folders to come back to on any server.
+    pub bookmarks: Vec<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -204,6 +206,7 @@ impl Default for Settings {
             frame_limits: Limits::default(),
             import_offered: false,
             editor: None,
+            bookmarks: Vec::new(),
             extra: Map::new(),
         }
     }

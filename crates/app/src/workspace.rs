@@ -1093,7 +1093,7 @@ fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> Po
     let server = tab.server.clone();
     let only = this.read(cx).for_tab && this.read(cx).terminals().count() == 1;
     let (rename, again, close) = (view.clone(), view.clone(), view);
-    let (copy, out, shown) = (this.clone(), this.clone(), this.clone());
+    let (copy, beside, out, shown) = (this.clone(), this.clone(), this.clone(), this.clone());
     let files = tab.files.is_some();
     let this = this.clone();
     let address = overview::host_port(&server);
@@ -1107,6 +1107,13 @@ fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> Po
         let server = server.clone();
         move |_, window, cx| copy.update(cx, |this, cx| this.open(server.clone(), files, window, cx))
     }))
+    .when(!files, |menu| {
+        let server = server.clone();
+        menu.item(PopupMenuItem::new("Open files").on_click(move |_, window, cx| {
+            let now = Shared::get(cx).store.server(&server.id).cloned().unwrap_or_else(|| server.clone());
+            beside.update(cx, |this, cx| this.open(now, true, window, cx));
+        }))
+    })
     .item(PopupMenuItem::new("Rename...").on_click(move |_, window, cx| {
         let (view, title) = (rename.clone(), rename.read(cx).title());
         dialogs::ask_text("Rename tab", "Rename", "Name", &title, window, cx, move |name, window, cx| {

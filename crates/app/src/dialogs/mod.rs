@@ -1,6 +1,7 @@
 //! Windows inside the window, and the pieces they share.
 
 pub mod about;
+pub mod bookmarks;
 pub mod connection;
 pub mod import;
 pub mod keys;

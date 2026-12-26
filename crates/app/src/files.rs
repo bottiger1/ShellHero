@@ -269,7 +269,7 @@ impl FilesView {
         }
     }
 
-    fn go(&mut self, path: RemotePath, cx: &mut Context<Self>) {
+    pub fn go(&mut self, path: RemotePath, cx: &mut Context<Self>) {
         if self.asks.is_none() {
             return;
         }
@@ -545,56 +545,30 @@ impl FilesView {
 
     // --- Bookmarks
 
-    fn change_bookmarks(&self, cx: &mut App, f: impl FnOnce(&mut Vec<String>)) {
-        let saved = Shared::change(cx, |store| {
-            if let Some(server) = store.servers.iter_mut().find(|s| s.id == self.server) {
-                f(&mut server.bookmarks);
-            }
-        });
-        if let Err(e) = saved {
-            crate::alert(&e, cx);
-        }
+    /// The folder shown. Nothing if its path is not text, which cannot be saved.
+    pub fn here(&self) -> Option<String> {
+        self.listing.as_ref().and_then(|l| String::from_utf8(l.path.as_bytes().to_vec()).ok())
     }
 
-    fn render_bookmarks(&self, ready: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let bookmarks = Shared::get(cx).store.server(&self.server).map(|s| s.bookmarks.clone());
-        // A path that is not text cannot be saved.
-        let here = self.listing.as_ref().and_then(|l| String::from_utf8(l.path.as_bytes().to_vec()).ok());
-        let marked = here.as_ref().is_some_and(|h| bookmarks.iter().flatten().any(|b| b == h));
-        let possible = here.is_some() && bookmarks.is_some();
-        let this = cx.entity();
+    pub fn ready(&self) -> bool {
+        self.asks.is_some() && self.listing.is_some()
+    }
+
+    fn render_bookmarks(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let store = &Shared::get(cx).store;
+        let own = store.server(&self.server).into_iter().flat_map(|s| &s.bookmarks);
+        let here = self.here();
+        let marked = own.chain(&store.settings.bookmarks).any(|b| Some(b) == here.as_ref());
         let icon = Icon::new(Lucide::Bookmark).when(marked, |icon| icon.text_color(cx.theme().success));
-        Button::new("bookmarks").small().ghost().icon(icon).tooltip("Bookmarks").disabled(!ready).dropdown_menu(move |menu, _, _| {
-            let menu = bookmarks.iter().flatten().fold(menu, |menu, path| {
-                let (this, to) = (this.clone(), path.clone());
-                menu.item(PopupMenuItem::new(sftp::shown(path.as_bytes())).checked(here.as_ref() == Some(path)).on_click(
-                    move |_, _, cx| this.update(cx, |this, cx| this.go(RemotePath::from(to.as_str()), cx)),
-                ))
-            });
-            let (this, here) = (this.clone(), here.clone());
-            let label = if marked { "Remove this folder" } else { "Add this folder" };
-            menu.when(bookmarks.iter().any(|b| !b.is_empty()), |menu| menu.separator()).item(
-                PopupMenuItem::new(label).disabled(!possible).on_click(move |_, _, cx| {
-                    let Some(here) = here.clone() else { return };
-                    this.update(cx, |this, cx| {
-                        this.change_bookmarks(cx, |all| {
-                            all.retain(|b| *b != here);
-                            if !marked {
-                                all.push(here);
-                                all.sort_by_key(|b| b.to_lowercase());
-                            }
-                        });
-                        cx.notify();
-                    });
-                }),
-            )
-        })
+        Button::new("bookmarks").small().ghost().icon(icon).tooltip("Bookmarks").disabled(!self.ready()).on_click(cx.listener(
+            |this, _, window, cx| dialogs::bookmarks::open(cx.entity(), this.server.clone(), window, cx),
+        ))
     }
 
     // --- Drawing
 
     fn render_top(&self, cx: &mut Context<Self>) -> Div {
-        let ready = self.asks.is_some() && self.listing.is_some();
+        let ready = self.ready();
         let at_top = self.listing.as_ref().is_none_or(|l| l.path.as_bytes() == b"/");
         let chosen: Vec<_> = self.selected.iter().cloned().collect();
         let count = |label: &str| if chosen.is_empty() { label.to_owned() } else { format!("{label} ({})", chosen.len()) };
@@ -608,7 +582,7 @@ impl FilesView {
                 }),
             ))
             .child(div().flex_1().min_w_0().child(Input::new(&self.path).small().disabled(!ready)))
-            .child(self.render_bookmarks(ready, cx))
+            .child(self.render_bookmarks(cx))
             .child(Button::new("reload").small().ghost().icon(Lucide::RefreshCw).tooltip("Refresh").disabled(!ready).on_click(
                 cx.listener(|this, _, _, cx| this.reload(cx)),
             ))
