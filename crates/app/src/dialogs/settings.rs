@@ -10,6 +10,7 @@ use gpui_kit::{
     div, point, prelude::*, px,
 };
 use sshtabs_core::{
+    APP_NAME,
     store::{Drawing, PqMode, Settings, Theme},
     term::{Frame, MAX_HISTORY_BYTES, Term, history_bytes, most_history_lines},
 };
@@ -449,7 +450,7 @@ impl Render for SettingsForm {
                         pick(|s, i| s.drawing = [Drawing::Automatic, Drawing::Cpu][i]),
                     ),
                 ))
-                .when(restart, |form| form.child(row("", hint("This applies after you restart SshTabs.", cx))))
+                .when(restart, |form| form.child(row("", hint(format!("This applies after you restart {APP_NAME}."), cx))))
                 .child(self.limit_row("screen", "Highest rate", &self.screen, "Match screen", &["240", "144", "120", "60", "30"]))
                 .child(self.limit_row("background", "In background", &self.background, "No extra limit", &["60", "30", "10", "5", "1"]))
                 .child(self.limit_row("battery", "On battery", &self.battery, "No extra limit", &["120", "60", "30"])),

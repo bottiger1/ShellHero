@@ -1,7 +1,7 @@
 //! Small Windows calls GPUI has no equivalent for.
 
 use gpui_kit::Window;
-use sshtabs_core::term::Rgb;
+use sshtabs_core::{APP_NAME, term::Rgb};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
@@ -14,7 +14,7 @@ use windows::{
             IDYES, IsIconic, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
         },
     },
-    core::{HSTRING, w},
+    core::HSTRING,
 };
 
 fn handle(window: &Window) -> Option<HWND> {
@@ -68,5 +68,5 @@ pub fn ask(text: &str) -> bool {
 
 fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     // SAFETY: both texts live until the call returns, and there is no owner window.
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("SshTabs"), style) }
+    unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(APP_NAME), style) }
 }

@@ -13,6 +13,7 @@ use gpui_kit::{
     div, prelude::*,
 };
 use sshtabs_core::{
+    APP_NAME,
     import::{self, ImportPlan},
     ssh::known_hosts::ssh_dir,
 };
@@ -92,7 +93,7 @@ impl Render for ImportForm {
             let user = if s.username.is_empty() { String::new() } else { format!("{}@", s.username) };
             let mut notes = c.notes.clone();
             if c.exists {
-                notes.insert(0, "Already in SshTabs".into());
+                notes.insert(0, format!("Already in {APP_NAME}"));
             }
             div()
                 .flex()

@@ -18,7 +18,7 @@ use gpui_kit::{
     },
     WindowControlArea, deferred, div, point, prelude::*, px, relative, size,
 };
-use sshtabs_core::store::{SavedTab, Server, TabKind, clean_folder, new_id};
+use sshtabs_core::{APP_NAME, store::{SavedTab, Server, TabKind, clean_folder, new_id}};
 
 use crate::{
     dialogs::{self, line, master::Unlock}, host_keys::HostKeys, icons::{Art, ArtButton as _}, key_list::{self, KeyList}, look, overview, platform,
@@ -148,13 +148,18 @@ fn title_bar(content: impl IntoElement, window: &Window, cx: &App) -> TitleBar {
         .child(button("minimize", IconName::WindowMinimize, WindowControlArea::Min))
         .child(button("maximize", size, WindowControlArea::Max))
         .child(button("close-window", IconName::WindowClose, WindowControlArea::Close));
+    // The buttons need the room in a narrow window.
+    let name = (window.viewport_size().width >= px(680.)).then(|| {
+        let name = div().min_w_0().truncate().text_sm().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(APP_NAME);
+        line().min_w_0().pl_2().pr_3().child(Art::App.draw()).child(name)
+    });
     TitleBar::new()
         .window_controls(false)
         .pl_1()
         .border_color(theme.border)
         .bg(theme.sidebar)
         .text_color(theme.sidebar_foreground)
-        .child(content)
+        .child(line().gap_0().flex_1().min_w_0().children(name).child(content))
         // Above dialogs, which cover the rest of the window.
         .child(div().w(px(102.)).h(px(34.)).flex_none().child(deferred(buttons).with_priority(1000)))
 }
@@ -177,7 +182,7 @@ pub fn open_window(
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {
-        window.set_window_title("SshTabs");
+        window.set_window_title(APP_NAME);
         look::follow(window, cx);
         let workspace = cx.new(|cx| Workspace::new(window, cx));
         then(&workspace, window, cx);
@@ -590,24 +595,24 @@ impl Workspace {
         self.remember(cx);
         match self.tabs.get(self.active) {
             Some(OpenTab::Terminal { view, .. }) => {
-                window.set_window_title(&format!("{} - SshTabs", view.read(cx).title()));
+                window.set_window_title(&format!("{} - {APP_NAME}", view.read(cx).title()));
                 view.update(cx, |view, cx| view.take_focus(window, cx));
             }
             Some(OpenTab::Servers) => {
-                window.set_window_title("Servers - SshTabs");
+                window.set_window_title(&format!("Servers - {APP_NAME}"));
                 // Typing searches at once.
                 self.search.update(cx, |search, cx| search.focus(window, cx));
             }
             Some(OpenTab::HostKeys(list)) => {
-                window.set_window_title("Host keys - SshTabs");
+                window.set_window_title(&format!("Host keys - {APP_NAME}"));
                 list.update(cx, |list, cx| {
                     list.reload(cx);
                     list.take_focus(window, cx);
                 });
             }
             other => {
-                let title = if let Some(OpenTab::Keys(_)) = other { "Keys - SshTabs" } else { "Tunnels - SshTabs" };
-                window.set_window_title(title);
+                let title = if let Some(OpenTab::Keys(_)) = other { "Keys" } else { "Tunnels" };
+                window.set_window_title(&format!("{title} - {APP_NAME}"));
                 self.focus.focus(window, cx);
             }
         }
@@ -835,6 +840,7 @@ impl Workspace {
             .gap_1()
             // Windows moves the window with the rest of the bar, and would keep the clicks.
             .id("bar-buttons")
+            .flex_none()
             .occlude()
             .child(button("overview", Art::Tunnels, "Tunnels").on_click(
                 cx.listener(|this, _, window, cx| this.open_tunnels(window, cx)),
@@ -856,7 +862,8 @@ impl Workspace {
 
     fn render_servers(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (this, menu, end) = (cx.entity(), cx.entity(), cx.entity());
-        let empty = Shared::get(cx).store.servers.is_empty();
+        let store = &Shared::get(cx).store;
+        let empty = store.servers.is_empty() && store.all_folders().is_empty();
         let servers = tree(&self.tree, move |i, entry, _, _, cx| {
             let item = entry.item();
             let folder = item.is_folder();
@@ -864,24 +871,6 @@ impl Workspace {
                 (true, true) => Art::FolderOpen,
                 (true, false) => Art::Folder,
                 _ => Art::Server,
-            };
-            let files = match Row::from_id(&item.id) {
-                Row::Server(id) => {
-                    let this = this.clone();
-                    let button = Button::new(("files", i)).ghost().xsmall().art(Art::Folder.draw(), true).tooltip("Files").on_click(
-                        move |_, window, cx| {
-                            // After this click is done, or the list takes the focus back.
-                            let (this, id) = (this.clone(), id.clone());
-                            window.defer(cx, move |window, cx| {
-                                this.update(cx, |this, cx| this.open_saved(&id, true, window, cx));
-                            });
-                        },
-                    );
-                    // The row does not take part in the click.
-                    let quiet = div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-                    Some(quiet.flex_none().invisible().group_hover("row", |s| s.visible()).child(button))
-                }
-                Row::Folder(_) => None,
             };
             let (this, id) = (this.clone(), item.id.clone());
             let zones = match Row::from_id(&item.id) {
@@ -902,7 +891,6 @@ impl Workspace {
             ListItem::new(i).py_0().child(
                 div()
                     .id(("row", i))
-                    .group("row")
                     .relative()
                     .w_full()
                     .py_0p5()
@@ -921,7 +909,6 @@ impl Workspace {
                     .text_sm()
                     .child(icon.draw())
                     .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
-                    .children(files)
                     .on_mouse_down(MouseButton::Left, move |e, window, cx| {
                         if e.click_count == 2
                             && let Row::Server(id) = Row::from_id(&id)
@@ -958,7 +945,8 @@ impl Workspace {
                     .id("servers")
                     .flex_1()
                     .min_h_0()
-                    // Below the last row.
+                    // Always leaves room to drop or right-click below the last row.
+                    .pb(px(28.))
                     .on_drop(move |dragged: &DraggedFolder, _, cx| {
                         end.update(cx, |this, cx| this.drop_folder(&dragged.0, &Place::Into(String::new()), cx));
                     })
@@ -981,6 +969,13 @@ impl Workspace {
                             .into_any_element()
                     } else {
                         servers.into_any_element()
+                    })
+                    // Beside the rows, which have menus of their own.
+                    .context_menu(|menu, _, _| {
+                        menu.item(PopupMenuItem::new("New server...").on_click(|_, window, cx| {
+                            dialogs::server::edit(Shared::settings(cx).new_server(), true, window, cx);
+                        }))
+                        .item(PopupMenuItem::new("New folder...").on_click(|_, window, cx| new_folder("", window, cx)))
                     }),
             )
     }
@@ -1257,7 +1252,7 @@ fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> Po
     }))
     .when(!files, |menu| {
         let server = server.clone();
-        menu.item(PopupMenuItem::new("Open files").on_click(move |_, window, cx| {
+        menu.item(PopupMenuItem::new("Open SFTP").on_click(move |_, window, cx| {
             let now = Shared::get(cx).store.server(&server.id).cloned().unwrap_or_else(|| server.clone());
             beside.update(cx, |this, cx| this.open(now, true, window, cx));
         }))
@@ -1304,7 +1299,7 @@ fn row_menu(
             menu.item(PopupMenuItem::new("Open").on_click(move |_, window, cx| {
                 this.update(cx, |this, cx| this.open_saved(&open, false, window, cx));
             }))
-            .item(PopupMenuItem::new("Open files").on_click(move |_, window, cx| {
+            .item(PopupMenuItem::new("Open SFTP").on_click(move |_, window, cx| {
                 files.update(cx, |this, cx| this.open_saved(&of, true, window, cx));
             }))
             .separator()

@@ -16,6 +16,7 @@ use gpui_kit::{
     Entity, actions, canvas, div, point, prelude::*, px, size,
 };
 use sshtabs_core::{
+    APP_NAME,
     live::{self, FromTab, ToTab},
     pacer::{Pacer, WindowState, on_battery},
     ssh::{Command, End, EndKind, Event, Link, Options, Question, Security, TunnelStatus, sftp},
@@ -776,7 +777,7 @@ impl TabView {
             Asking::HostKey { host, kind, fingerprint, .. } => card
                 .child(heading("Unknown server".into()))
                 .child(format!(
-                    "SshTabs has no key on record for {host}, so it cannot tell whether this is really that server. If you can, compare this fingerprint with the one the server's owner gave you."
+                    "{APP_NAME} has no key on record for {host}, so it cannot tell whether this is really that server. If you can, compare this fingerprint with the one the server's owner gave you."
                 ))
                 .child(
                     div()

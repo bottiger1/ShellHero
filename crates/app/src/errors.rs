@@ -10,6 +10,7 @@ use std::{
     sync::Mutex,
 };
 
+use sshtabs_core::APP_NAME;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 const LIMIT: u64 = 256 * 1024;
@@ -65,7 +66,7 @@ pub fn start(dir: &Path) {
     std::panic::set_hook(Box::new(move |info| {
         // The message is left out, because it can quote the data that caused it.
         let place = info.location().map(ToString::to_string).unwrap_or_default();
-        log.line(&format!("SshTabs {} failed at {place}", env!("CARGO_PKG_VERSION")));
+        log.line(&format!("{APP_NAME} {} failed at {place}", env!("CARGO_PKG_VERSION")));
     }));
 }
 

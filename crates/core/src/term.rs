@@ -116,7 +116,7 @@ impl OnSize for Replies {
 
 impl OnXtversion for Replies {
     fn on_xtversion<'t>(&mut self, _: &'t Terminal<'_>) -> Option<&'t [u8]> {
-        Some(b"SshTabs")
+        Some(crate::APP_NAME.as_bytes())
     }
 }
 
@@ -494,7 +494,7 @@ mod tests {
         t.write(b"\x1b[18t");
         assert_eq!(t.take_replies(), b"\x1b[8;30;100t");
         t.write(b"\x1b[>q");
-        assert_eq!(t.take_replies(), b"\x1bP>|SshTabs\x1b\\");
+        assert_eq!(t.take_replies(), format!("\x1bP>|{}\x1b\\", crate::APP_NAME).as_bytes());
     }
 
     #[test]

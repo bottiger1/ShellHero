@@ -7,7 +7,7 @@ use gpui_kit::{
     component::{ActiveTheme as _, WindowExt as _, scroll::ScrollableElement as _},
     div, prelude::*, px, uniform_list,
 };
-use sshtabs_core::store::Store;
+use sshtabs_core::{APP_NAME, store::Store};
 
 use super::{column, heading, hint};
 
@@ -22,7 +22,7 @@ struct About {
 
 pub fn open(window: &mut Window, cx: &mut App) {
     let view = cx.new(|_| About { lines: Rc::new(wrap(LICENSES)), scroll: UniformListScrollHandle::new() });
-    super::show("About SshTabs", 860., view, |_, window, cx| window.close_dialog(cx), window, cx);
+    super::show(format!("About {APP_NAME}"), 860., view, |_, window, cx| window.close_dialog(cx), window, cx);
 }
 
 /// Lines short enough for the list, whose rows are all one line high.
@@ -52,7 +52,7 @@ impl Render for About {
         // What is left under the title and the lines above the list.
         let height = (window.viewport_size().height - px(330.)).clamp(px(80.), px(420.));
         column()
-            .child(div().child(format!("SshTabs {}", env!("CARGO_PKG_VERSION"))))
+            .child(div().child(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"))))
             .child(hint("A simple tabbed SSH client. The terminal is Ghostty's.", cx))
             .child(hint(
                 format!("Servers and settings are kept in {}.", Store::default_dir().join("SshTabs.json").display()),

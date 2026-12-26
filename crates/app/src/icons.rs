@@ -30,6 +30,8 @@ macro_rules! art {
 
 art! {
     About "about",
+    // The program itself. Windows gets it from `assets/icon.ico`.
+    App "app",
     Bookmark "bookmark",
     BrokenLink "broken-link",
     Delete "delete",

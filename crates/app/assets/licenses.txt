@@ -1,4 +1,4 @@
-SshTabs uses these libraries. Their licence texts follow the list.
+This program uses these libraries. Their licence texts follow the list.
 
 Ghostty (libghostty-vt)  -  MIT  -  https://github.com/ghostty-org/ghostty
 Material Icon Theme  -  MIT  -  https://github.com/material-extensions/vscode-material-icon-theme

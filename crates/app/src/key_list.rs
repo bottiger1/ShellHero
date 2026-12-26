@@ -13,6 +13,7 @@ use gpui_kit::{
     div, prelude::*, px,
 };
 use sshtabs_core::{
+    APP_NAME,
     keys::inspect,
     store::{KeyChoice, Store, StoredKey},
 };
@@ -180,7 +181,7 @@ fn row(i: usize, row: &Row, cx: &App) -> Div {
                 shared::copy(public.clone(), cx);
             }));
         match row.place {
-            Place::File(path) => menu.item(PopupMenuItem::new("Store in SshTabs...").on_click(move |_, window, cx| {
+            Place::File(path) => menu.item(PopupMenuItem::new(format!("Store in {APP_NAME}...")).on_click(move |_, window, cx| {
                 keys::add(path.clone(), true, None, window, cx);
             })),
             Place::Stored(key) => {

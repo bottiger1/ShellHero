@@ -22,7 +22,7 @@ try {
         }
     }
     $out = New-Object Text.StringBuilder
-    [void]$out.AppendLine("SshTabs uses these libraries. Their licence texts follow the list.`r`n")
+    [void]$out.AppendLine("This program uses these libraries. Their licence texts follow the list.`r`n")
     [void]$out.AppendLine("Ghostty (libghostty-vt)  -  MIT  -  https://github.com/ghostty-org/ghostty")
     [void]$out.AppendLine("Material Icon Theme  -  MIT  -  https://github.com/material-extensions/vscode-material-icon-theme")
     $list | ForEach-Object { [void]$out.AppendLine($_) }

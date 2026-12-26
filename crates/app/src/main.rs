@@ -8,6 +8,7 @@ use std::{
 use gpui_kit::{App, Bounds};
 use sshtabs::{dialogs, errors, platform::{ask, tell}, shared::Shared, workspace};
 use sshtabs_core::{
+    APP_NAME,
     ssh::known_hosts::OpenSshFile,
     store::{Drawing, Store, StoreError},
 };
@@ -33,7 +34,7 @@ fn open_store() -> Option<Store> {
                 }
             }
             Err(e) => {
-                tell(&format!("SshTabs cannot start: {e}\n\nRepair or move the file away, then try again."));
+                tell(&format!("{APP_NAME} cannot start: {e}\n\nRepair or move the file away, then try again."));
                 return None;
             }
         }
@@ -49,11 +50,11 @@ fn only_copy() -> Option<File> {
     match File::create(&path).map(|file| (file.try_lock(), file)) {
         Ok((Ok(()), file)) => Some(file),
         Ok((Err(TryLockError::WouldBlock), _)) => {
-            tell("SshTabs is already open.");
+            tell(&format!("{APP_NAME} is already open."));
             None
         }
         Ok((Err(TryLockError::Error(e)), _)) | Err(e) => {
-            tell(&format!("SshTabs cannot start, because it cannot use {}: {e}", path.display()));
+            tell(&format!("{APP_NAME} cannot start, because it cannot use {}: {e}", path.display()));
             None
         }
     }
@@ -65,18 +66,18 @@ fn main() {
     let Some(mut store) = open_store() else { return };
     let ssh = OpenSshFile::default_path();
     if let Err(e) = store.take_over_host_keys(&ssh) {
-        tell(&format!("The server keys you accepted before could not be read from {}: {e}\n\nSshTabs will ask about each server again.", ssh.0.display()));
+        tell(&format!("The server keys you accepted before could not be read from {}: {e}\n\n{APP_NAME} will ask about each server again.", ssh.0.display()));
     }
     store.unlock_remembered();
     // Finds out now, rather than after something was typed.
     if let Err(e) = store.save() {
         tell(&format!(
-            "SshTabs keeps its settings in a file beside the program, but it cannot write there: {e}\n\nMove SshTabs.exe to a folder of your own. Until then nothing you change is kept."
+            "{APP_NAME} keeps its settings in a file beside the program, but it cannot write there: {e}\n\nMove the program to a folder of your own. Until then nothing you change is kept."
         ));
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(runtime) => runtime,
-        Err(e) => return tell(&format!("SshTabs cannot start: {e}")),
+        Err(e) => return tell(&format!("{APP_NAME} cannot start: {e}")),
     };
     if store.settings.drawing == Drawing::Cpu {
         gpui_renderer_d3d11::force_software_rendering();
