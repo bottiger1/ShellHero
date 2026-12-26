@@ -5,7 +5,10 @@ use std::{
     fs,
     io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -37,6 +40,12 @@ pub struct Setup {
     pub modes: Arc<Mutex<HashMap<String, u32>>>,
     /// The permissions of this one cannot be changed.
     pub not_mine: &'static str,
+    /// This path becomes a link to the other one as soon as its folder was listed.
+    pub swap: Option<(&'static str, &'static str)>,
+    pub swapped: Arc<AtomicBool>,
+    /// Whether permissions can be set without following links. "Some(false)" is a server that
+    /// says so, but always fails.
+    pub lsetstat: Option<bool>,
 }
 
 enum Open {
@@ -105,11 +114,15 @@ impl FileServer {
         Self { setup, open: HashMap::new(), last: 0 }
     }
 
+    fn links(&self) -> impl Iterator<Item = &(&'static str, &'static str)> {
+        self.setup.links.iter().chain(self.setup.swap.iter().filter(|_| self.setup.swapped.load(Ordering::SeqCst)))
+    }
+
     /// The path with links followed. The last part only when asked.
     fn real(&self, path: &SftpString, follow: bool) -> String {
         let mut path = tidy(&path.to_string_lossy());
         for _ in 0..8 {
-            for (link, target) in &self.setup.links {
+            for (link, target) in self.links() {
                 if (follow && path == *link) || path.starts_with(&format!("{link}/")) {
                     path = format!("{target}{}", &path[link.len()..]);
                 }
@@ -128,7 +141,7 @@ impl FileServer {
     }
 
     fn attrs(&self, path: &str) -> Reply<FileAttributes> {
-        if self.setup.links.iter().any(|l| l.0 == path) {
+        if self.links().any(|l| l.0 == path) {
             let mut attrs = FileAttributes { size: Some(1), permissions: Some(0o777), mtime: Some(1), atime: Some(1), ..Default::default() };
             attrs.set_symlink(true);
             return Ok(attrs);
@@ -177,6 +190,9 @@ impl Handler for FileServer {
         let mut version = Version::new();
         if self.setup.posix_rename {
             version.extensions.insert("posix-rename@openssh.com".into(), "1".into());
+        }
+        if self.setup.lsetstat.is_some() {
+            version.extensions.insert("lsetstat@openssh.com".into(), "1".into());
         }
         Ok(version)
     }
@@ -269,6 +285,9 @@ impl Handler for FileServer {
                 names.push(File { filename: SftpString::from(name), longname: String::new(), attrs: self.attrs(link)? });
             }
         }
+        if self.setup.swap.is_some_and(|s| s.0.rsplit_once('/').is_some_and(|s| s.0 == path)) {
+            self.setup.swapped.store(true, Ordering::SeqCst);
+        }
         Ok(self.keep(id, Open::Folder(Some(names))))
     }
 
@@ -327,6 +346,18 @@ impl Handler for FileServer {
             let len = u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize;
             Some((SftpString::from(data.get(at + 4..at + 4 + len)?), at + 4 + len))
         };
+        if request == "lsetstat@openssh.com" && let Some(works) = self.setup.lsetstat {
+            let (path, next) = text(0).ok_or(StatusCode::BadMessage)?;
+            let path = self.real(&path, false);
+            // Only the permissions are there.
+            let [0, 0, 0, 4, mode @ ..] = &data[next..] else { return Err(StatusCode::BadMessage.into()) };
+            let mode = u32::from_be_bytes(mode.try_into().map_err(|_| StatusCode::BadMessage)?);
+            if !works || self.links().any(|l| l.0 == path) {
+                return Err(StatusCode::Failure.into());
+            }
+            self.set(&path, &FileAttributes { permissions: Some(mode), ..FileAttributes::empty() })?;
+            return Ok(ok(id).into());
+        }
         if request != "posix-rename@openssh.com" || !self.setup.posix_rename {
             return Err(StatusCode::OpUnsupported.into());
         }

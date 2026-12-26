@@ -372,7 +372,7 @@ async fn openssh_agrees() {
     let (mut second, pipe) = start();
     let folders = RawSftpSession::new(pipe);
     folders.init().await.unwrap();
-    let sftp = Arc::new(Server { files, folders });
+    let sftp = Arc::new(Server { files, folders, lsetstat: false, lsetstat_works: AtomicBool::new(false) });
     let (there, here) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let root = path(&format!("/{}", there.path().to_string_lossy().replace('\\', "/").replacen(':', "", 1)));
     let big: Vec<u8> = (0..2_000_000u32).map(|n| (n % 251) as u8).collect();
@@ -554,9 +554,9 @@ fn long_paths_count_in_full() {
     let entry = || russh_sftp::protocol::File { filename: path("a"), longname: String::new(), attrs: Metadata::empty() };
     let name = Name { id: 0, files: vec![entry()] };
     let folder = |n: usize| path(&"x".repeat(n));
-    let mut room = Room { entries: 100, bytes: 100_000, ..Room::new() };
+    let mut room = Room { entries: Arc::new(100.into()), bytes: Arc::new(100_000.into()), ..Room::new() };
     assert!(room.take(&folder(20_000), &name).is_ok());
-    assert!(room.bytes <= 20_000);
+    assert!(room.bytes.load(Ordering::Relaxed) <= 20_000);
     assert!(room.take(&folder(20_000), &name).is_err());
     let mut room = Room::new();
     assert!(room.take(&folder(LONGEST_PATH - 2), &name).is_ok());
@@ -748,4 +748,41 @@ async fn properties_count_what_is_inside() {
     let found = facts(Some(path("/d/link")), Vec::new()).await;
     assert!(matches!(&found[..], [Fact::About(a)] if a.target == Some(path("/d"))), "{found:?}");
     assert_eq!(facts(Some(path("/none")), Vec::new()).await, [Fact::Failed("It does not exist.".into())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_became_a_link_is_not_followed() {
+    // Without the request for it, with it, and with one that never works.
+    for lsetstat in [None, Some(true), Some(false)] {
+        let mut modes = Arc::default();
+        let mut w = Window::open(|f| {
+            (f.lsetstat, f.swap) = (lsetstat, Some(("/d/a", "/other")));
+            modes = f.modes.clone();
+        })
+        .await;
+        for name in ["d/a", "d/b", "other"] {
+            make(&w.there, name, b"");
+        }
+        let change = Change { mask: 0o777, bits: 0o750, scope: Scope::All, run_files: true };
+        w.ask(Ask::Permissions { paths: vec![path("/d")], change });
+        loop {
+            match w.next().await {
+                Told::Changed(_) => break,
+                Told::Jobs(jobs) if jobs.iter().any(|j| matches!(j.state, State::Failed(_))) => break,
+                _ => {}
+            }
+        }
+        let mode = |path: &str| modes.lock().unwrap().get(path).copied();
+        assert_eq!(["/d", "/d/b", "/other"].map(mode), [Some(0o750), Some(0o750), None], "{lsetstat:?}");
+    }
+}
+
+#[test]
+fn folders_read_at_the_same_time_share_the_limit() {
+    let file = russh_sftp::protocol::File { filename: "a".into(), longname: String::new(), attrs: Metadata::empty() };
+    let name = Name { id: 0, files: vec![file; MOST_STEPS / 2] };
+    let mut rooms = [Room::new(), Room::new()];
+    rooms[1] = rooms[0].clone();
+    let full = |room: &mut Room| room.take(&path("/"), &name).is_err();
+    assert_eq!([full(&mut rooms[0]), full(&mut rooms[1]), full(&mut rooms[0])], [false, false, true]);
 }

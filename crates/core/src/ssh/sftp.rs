@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -23,7 +23,7 @@ use russh::{
 };
 use russh_sftp::{
     client::{Config, RawSftpSession, SftpSession, error::Error, fs::Metadata},
-    protocol::{FileAttributes, Name, OpenFlags, SftpString, StatusCode},
+    protocol::{FileAttributes, Name, OpenFlags, Packet, SftpString, StatusCode},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
@@ -531,7 +531,13 @@ struct Server {
     /// For reading folders bit by bit. The other one takes in all of a folder, however large the
     /// server makes it.
     folders: RawSftpSession,
+    /// The server can change permissions without following links.
+    lsetstat: bool,
+    /// It has done so. Some say they can, but their system cannot.
+    lsetstat_works: AtomicBool,
 }
+
+const LSETSTAT: &str = "lsetstat@openssh.com";
 
 impl Deref for Server {
     type Target = SftpSession;
@@ -541,17 +547,18 @@ impl Deref for Server {
     }
 }
 
-/// How much of the server's folders is taken in for one thing the user does.
+/// How much of the server's folders is taken in for one thing the user does. Clones share it.
+#[derive(Clone)]
 struct Room {
-    entries: usize,
-    bytes: usize,
+    entries: Arc<AtomicUsize>,
+    bytes: Arc<AtomicUsize>,
     /// Nobody waits for it any more.
     stop: Arc<AtomicBool>,
 }
 
 impl Room {
     fn new() -> Self {
-        Self { entries: MOST_STEPS, bytes: 256 * 1024 * 1024, stop: Arc::default() }
+        Self { entries: Arc::new(MOST_STEPS.into()), bytes: Arc::new((256 * 1024 * 1024).into()), stop: Arc::default() }
     }
 
     /// Makes room for a part of this folder.
@@ -568,14 +575,42 @@ impl Room {
         }
         let bytes: usize = name.files.iter().map(|f| 300 + 4 * path(f) + f.longname.len()).sum();
         // An empty answer counts too, or a server could go on with those.
-        let left = (self.entries.checked_sub(name.files.len().max(1)), self.bytes.checked_sub(bytes));
-        let (Some(entries), Some(bytes)) = left else { return Err(Error::Limited(TOO_MANY.into())) };
-        (self.entries, self.bytes) = (entries, bytes);
-        Ok(())
+        let fits = |left: &AtomicUsize, n| left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(n)).is_ok();
+        if fits(&self.entries, name.files.len().max(1)) && fits(&self.bytes, bytes) { Ok(()) } else { Err(Error::Limited(TOO_MANY.into())) }
     }
 }
 
 impl Server {
+    /// Changes the permissions of a file or folder, not of what a link leads to. Someone else
+    /// could have put a link there since the folder was read.
+    async fn set_mode(&self, path: RemotePath, mode: u32) -> Result<(), Error> {
+        if self.lsetstat {
+            let name = path.as_bytes();
+            let mut data = (name.len() as u32).to_be_bytes().to_vec();
+            data.extend(name);
+            // Only the permissions are given.
+            data.extend(4u32.to_be_bytes());
+            data.extend(mode.to_be_bytes());
+            match self.folders.extended(LSETSTAT, data).await? {
+                Packet::Status(s) if s.status_code == StatusCode::Ok => {
+                    self.lsetstat_works.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+                // Where it never worked, the older way is left.
+                Packet::Status(s)
+                    if matches!(s.status_code, StatusCode::Failure | StatusCode::OpUnsupported)
+                        && !self.lsetstat_works.load(Ordering::Relaxed) => {}
+                Packet::Status(s) => return Err(s.into()),
+                _ => return Err(Error::UnexpectedPacket),
+            }
+        }
+        // This follows links, so a link made right between these two would still be followed.
+        if self.symlink_metadata(path.clone()).await?.is_symlink() {
+            return Ok(());
+        }
+        self.set_metadata(path, FileAttributes { permissions: Some(mode), ..FileAttributes::empty() }).await
+    }
+
     /// What copying a file or folder to a place on this PC would make, and how much is left out.
     async fn steps(&self, from: RemotePath, to: PathBuf) -> Result<(Vec<Step<RemotePath, PathBuf>>, usize), Halt> {
         let m = self.metadata(from.clone()).await?;
@@ -641,8 +676,9 @@ async fn open(handle: &Handle<Client>) -> Result<Server, String> {
     let config = || Config { request_timeout_secs: 300, max_concurrent_reads: 8, ..Default::default() };
     let files = SftpSession::new_with_config(channel(handle).await?, config()).await.map_err(|_| REFUSED)?;
     let folders = RawSftpSession::new_with_config(channel(handle).await?, config());
-    folders.init().await.map_err(|_| REFUSED)?;
-    Ok(Server { files, folders })
+    let version = folders.init().await.map_err(|_| REFUSED)?;
+    let lsetstat = version.extensions.get(LSETSTAT).is_some_and(|v| v == "1");
+    Ok(Server { files, folders, lsetstat, lsetstat_works: AtomicBool::new(false) })
 }
 
 /// Reads the server's files for another program, such as Explorer. Its functions wait for the
@@ -1140,13 +1176,13 @@ async fn properties(sftp: &Arc<Server>, path: Option<RemotePath>, folders: Vec<R
     let (mut inside, mut told) = (Inside::default(), Instant::now());
     let mut waiting = folders;
     // One after the other would take long when the server is far away.
-    let mut reading = JoinSet::new();
+    let (mut reading, room) = (JoinSet::new(), Room::new());
     loop {
         while reading.len() < 8
             && let Some(folder) = waiting.pop()
         {
-            let sftp = sftp.clone();
-            reading.spawn(async move { read(&sftp, &folder, &mut Room::new()).await });
+            let (sftp, mut room) = (sftp.clone(), room.clone());
+            reading.spawn(async move { read(&sftp, &folder, &mut room).await });
         }
         let Some(result) = reading.join_next().await else { break };
         match result {
@@ -1163,15 +1199,11 @@ async fn properties(sftp: &Arc<Server>, path: Option<RemotePath>, folders: Vec<R
             }
             Ok(Err(Error::Status(_))) => inside.unread += 1,
             Ok(Err(e)) => {
+                let _ = tell.send(Fact::Inside(inside));
                 let _ = tell.send(Fact::Failed(say(&e)));
                 return;
             }
             Err(_) => return,
-        }
-        if inside.files + inside.folders > MOST_STEPS as u64 {
-            let _ = tell.send(Fact::Inside(inside));
-            let _ = tell.send(Fact::Failed(TOO_MANY.into()));
-            return;
         }
         if told.elapsed() > Duration::from_millis(200) {
             told = Instant::now();
@@ -1542,10 +1574,7 @@ impl Copy {
     async fn permissions(&self, paths: Vec<RemotePath>, change: Change) -> Result<(), Halt> {
         let set = |path: RemotePath, mode: u32| {
             let sftp = self.sftp.clone();
-            async move {
-                let mode = FileAttributes { permissions: Some(mode), ..FileAttributes::empty() };
-                (name_of(&path), sftp.set_metadata(path, mode).await)
-            }
+            async move { (name_of(&path), sftp.set_mode(path, mode).await) }
         };
         let mut refused = (0, String::new());
         // Without a connection there is no point in going on.
