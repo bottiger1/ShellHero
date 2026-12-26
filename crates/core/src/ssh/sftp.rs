@@ -315,8 +315,16 @@ impl Room {
         Self { entries: MOST_STEPS, bytes: 256 * 1024 * 1024 }
     }
 
-    fn take(&mut self, name: &Name) -> Result<(), Error> {
-        let bytes: usize = name.files.iter().map(|f| 300 + f.filename.as_bytes().len() + f.longname.len()).sum();
+    /// Makes room for a part of this folder.
+    fn take(&mut self, folder: &RemotePath, name: &Name) -> Result<(), Error> {
+        let folder = folder.as_bytes().len();
+        // Every entry is kept with its whole path, and that of the copy on this PC, where a byte
+        // can become three.
+        let path = |f: &russh_sftp::protocol::File| folder + 1 + f.filename.as_bytes().len();
+        if name.files.iter().any(|f| path(f) > LONGEST_PATH) {
+            return Err(Error::Limited(TOO_LONG.into()));
+        }
+        let bytes: usize = name.files.iter().map(|f| 300 + 4 * path(f) + f.longname.len()).sum();
         // An empty answer counts too, or a server could go on with those.
         let left = (self.entries.checked_sub(name.files.len().max(1)), self.bytes.checked_sub(bytes));
         let (Some(entries), Some(bytes)) = left else { return Err(Error::Limited(TOO_MANY.into())) };
@@ -734,7 +742,7 @@ async fn read(sftp: &Server, path: &RemotePath, room: &mut Room) -> Result<Vec<(
     let result = loop {
         match sftp.folders.readdir(handle.clone()).await {
             Ok(name) => {
-                if let Err(e) = room.take(&name) {
+                if let Err(e) = room.take(path, &name) {
                     break Err(e);
                 }
                 // A name cannot have a slash. One that does would point to somewhere else.
@@ -890,6 +898,11 @@ enum Step<From, To> {
 const MOST_STEPS: usize = if cfg!(test) { 2_000 } else { 1_000_000 };
 
 const TOO_MANY: &str = "There are too many files.";
+
+/// In bytes. Linux allows 4096.
+const LONGEST_PATH: usize = 32 * 1024;
+
+const TOO_LONG: &str = "The path is too long.";
 
 /// Removes an unfinished file, also when the program gives up in the middle.
 struct Part(Option<PathBuf>);

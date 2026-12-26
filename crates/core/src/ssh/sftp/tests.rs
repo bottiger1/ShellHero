@@ -530,3 +530,18 @@ async fn files_can_be_read_from_outside() {
     let end = tokio::task::spawn_blocking(move || source.read("/d/deep/big".into(), 0).read(&mut [0; 10]));
     assert!(end.await.unwrap().is_err());
 }
+
+/// Entries are kept with their whole path, so a long one must not get around the limit.
+#[test]
+fn long_paths_count_in_full() {
+    let entry = || russh_sftp::protocol::File { filename: path("a"), longname: String::new(), attrs: Metadata::empty() };
+    let name = Name { id: 0, files: vec![entry()] };
+    let folder = |n: usize| path(&"x".repeat(n));
+    let mut room = Room { entries: 100, bytes: 100_000 };
+    assert!(room.take(&folder(20_000), &name).is_ok());
+    assert!(room.bytes <= 20_000);
+    assert!(room.take(&folder(20_000), &name).is_err());
+    let mut room = Room::new();
+    assert!(room.take(&folder(LONGEST_PATH - 2), &name).is_ok());
+    assert_eq!(say(&room.take(&folder(LONGEST_PATH), &name).unwrap_err()), TOO_LONG);
+}
