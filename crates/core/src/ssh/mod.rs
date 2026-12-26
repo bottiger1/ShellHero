@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::store::{KeyChoice, PqMode, Proxy, Secret, Server, Settings, Tunnel};
 use known_hosts::{KnownHosts, Verdict};
-pub use kex::{is_post_quantum, methods};
+pub use kex::{Advice, advice, is_post_quantum, methods};
 pub use tunnel::{TunnelState, TunnelStatus};
 
 /// Messages that only say it ended. A better reason replaces them when there is one.

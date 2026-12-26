@@ -30,6 +30,25 @@ pub fn is_post_quantum(name: &str) -> bool {
     POST_QUANTUM.iter().any(|n| n.as_ref() == name)
 }
 
+/// Why a method is better left off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Advice {
+    /// Broken or on its way out. OpenSSH no longer offers it.
+    Deprecated(&'static str),
+    /// Works safely today, but there are better ones.
+    NotRecommended(&'static str),
+}
+
+/// Nothing for a method that is fine.
+pub fn advice(name: &str) -> Option<Advice> {
+    match name {
+        "ssh-rsa" => Some(Advice::Deprecated("Signs with SHA-1")),
+        "diffie-hellman-group14-sha256" => Some(Advice::NotRecommended("Uses a 2048-bit group")),
+        "hmac-sha2-512" | "hmac-sha2-256" => Some(Advice::NotRecommended("The etm versions are safer")),
+        _ => None,
+    }
+}
+
 /// The names in each group of methods, by what the group is for.
 pub(super) fn names(p: &Preferred) -> [(&'static str, Vec<String>); 4] {
     fn list<T: AsRef<str>>(all: &[T]) -> Vec<String> {
@@ -83,5 +102,22 @@ pub fn preferred(mode: PqMode, known: &[Algorithm], rejected: &[String]) -> Resu
     match names(&preferred).into_iter().find(|(_, names)| names.is_empty()) {
         Some((what, _)) => Err(what),
         None => Ok(preferred),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn everything_advised_against_can_be_left_out() {
+        let all: Vec<String> = methods().into_iter().flat_map(|(_, names)| names).collect();
+        let bad: Vec<String> = all.into_iter().filter(|n| advice(n).is_some()).collect();
+        // Fails when a name here is not one the app offers.
+        assert_eq!(bad, ["diffie-hellman-group14-sha256", "hmac-sha2-512", "hmac-sha2-256", "ssh-rsa"]);
+        for mode in [PqMode::Prefer, PqMode::Require, PqMode::Off] {
+            let left = names(&preferred(mode, &[], &bad).unwrap());
+            assert!(left.iter().flat_map(|(_, n)| n).all(|n| advice(n).is_none()));
+        }
     }
 }
