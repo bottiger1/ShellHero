@@ -39,6 +39,7 @@ use crate::{
     drag_out,
     editing::{self, Edit, version},
     file_list::{COLUMNS, Cache, GAP, NARROWEST, age, extension, fit, label, left, sort, steps},
+    icons::{Art, ArtButton as _, file_picture},
     platform::local_time,
     shared::{self, Shared},
 };
@@ -891,8 +892,8 @@ impl FilesView {
         let own = store.server(&self.server).into_iter().flat_map(|s| &s.bookmarks);
         let here = self.here();
         let marked = own.chain(&store.settings.bookmarks).any(|b| Some(b) == here.as_ref());
-        let icon = Icon::new(Lucide::Bookmark).when(marked, |icon| icon.text_color(cx.theme().success));
-        Button::new("bookmarks").small().ghost().icon(icon).tooltip("Bookmarks").disabled(!self.ready()).on_click(cx.listener(
+        let icon = if marked { Art::Bookmark.draw() } else { Art::Bookmark.draw_gray() };
+        Button::new("bookmarks").small().ghost().art(icon, self.ready()).tooltip("Bookmarks").disabled(!self.ready()).on_click(cx.listener(
             |this, _, window, cx| dialogs::bookmarks::open(cx.entity(), this.server.clone(), window, cx),
         ))
     }
@@ -1027,7 +1028,7 @@ impl FilesView {
     /// The path, with every folder on the way to click.
     fn render_path(&self, cx: &mut Context<Self>) -> Div {
         let ready = self.ready();
-        let edit = Button::new("edit-path").small().ghost().icon(Lucide::Pencil).tooltip("Edit path").disabled(!ready);
+        let edit = Button::new("edit-path").small().ghost().art(Art::Edit.draw(), ready).tooltip("Edit path").disabled(!ready);
         let edit = edit.selected(self.typing).on_click(cx.listener(|this, _, window, cx| this.edit_path(window, cx)));
         // As wide as the path is, so that the buttons go below before they would cover it.
         let bar = line().flex_auto().max_w_full().min_w(px(if self.typing { 400. } else { 240. })).gap_1();
@@ -1062,12 +1063,12 @@ impl FilesView {
         let (from, this) = (chosen.clone(), cx.entity());
         let buttons = line()
             .flex_none()
-            .child(Button::new("reload").small().ghost().icon(Lucide::RefreshCw).tooltip("Refresh").disabled(!ready).on_click(
+            .child(Button::new("reload").small().ghost().art(Art::Refresh.draw(), ready).tooltip("Refresh").disabled(!ready).on_click(
                 cx.listener(|this, _, _, cx| this.reload(cx)),
             ))
             .child(self.render_bookmarks(cx))
             .child(
-                Button::new("upload").small().outline().icon(Lucide::Upload).label("Upload").disabled(!ready).dropdown_caret(true).dropdown_menu(
+                Button::new("upload").small().outline().art_label(Art::Upload, "Upload", ready).disabled(!ready).dropdown_caret(true).dropdown_menu(
                     move |menu, _, _| {
                         [("Files...", false), ("Folders...", true)].into_iter().fold(menu, |menu, (label, folders)| {
                             let this = this.clone();
@@ -1079,7 +1080,7 @@ impl FilesView {
                 ),
             )
             .child(
-                Button::new("download").min_w(px(134.)).small().outline().icon(Lucide::Download).label(count("Download")).disabled(!ready || chosen.is_empty())
+                Button::new("download").min_w(px(134.)).small().outline().art_label(Art::Download, count("Download"), ready && !chosen.is_empty()).disabled(!ready || chosen.is_empty())
                     .on_click(cx.listener(move |this, _, window, cx| this.download(from.clone(), window, cx))),
             );
         // "Download" has room for a number, or choosing files could move the list. In a narrow
@@ -1090,24 +1091,24 @@ impl FilesView {
     fn render_row(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(entry) = self.listing.as_ref().and_then(|l| l.entries.get(i)) else { return div().into_any_element() };
         let selected = self.selected.contains(&entry.path);
-        let icon = if entry.kind == Kind::Folder { Lucide::Folder } else { Lucide::File };
+        let picture = file_picture(&entry.name, entry.kind == Kind::Folder, cx.theme().is_dark());
         let (menu, target) = (cx.entity(), entry.clone());
         let name = line()
             .min_w_0()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.on_name = true))
-            .child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
+            .child(picture)
             .child(div().min_w_0().truncate().child(entry.name.clone()))
             .when(entry.link, |name| {
-                let (icon, color, text) = if entry.broken {
-                    (Lucide::Unlink, cx.theme().danger, "Broken link")
+                let (art, text) = if entry.broken {
+                    (Art::BrokenLink, "Broken link")
                 } else {
-                    (Lucide::Link, cx.theme().muted_foreground, "Link")
+                    (Art::Link, "Link")
                 };
                 name.child(
                     div()
                         .id(("link", i))
                         .flex_none()
-                        .child(Icon::new(icon).xsmall().text_color(color))
+                        .child(art.draw())
                         .tooltip(move |window, cx| Tooltip::new(text).build(window, cx)),
                 )
             });
@@ -1216,14 +1217,14 @@ impl FilesView {
             State::Failed(why) => state.child(problem(why.clone(), cx).min_w_0()),
         };
         let icon = match job.task {
-            Work::Upload => Lucide::ArrowUp,
-            Work::Download => Lucide::ArrowDown,
-            Work::Delete => Lucide::Trash,
+            Work::Upload => Art::Upload,
+            Work::Download => Art::Download,
+            Work::Delete => Art::Delete,
         };
         line()
             .min_h(px(28.))
             .gap_3()
-            .child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
+            .child(icon.draw())
             .child(div().w(self.name_width()).flex_none().truncate().child(job.name.clone()))
             .child(state)
     }
@@ -1354,7 +1355,7 @@ impl FilesView {
         line()
             .min_h(px(28.))
             .gap_3()
-            .child(Icon::new(Lucide::Pencil).small().text_color(cx.theme().muted_foreground))
+            .child(Art::Edit.draw())
             .child(div().w(self.name_width()).flex_none().truncate().child(edit.name.clone()))
             .child(state.child(done.on_click(cx.listener(move |this, _, window, cx| this.stop_editing(&local, window, cx)))))
     }

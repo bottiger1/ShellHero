@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use gpui_kit::{
     App, Context, Div, Entity, Render, SharedString, Subscription, Window,
-    assets::IconName as Lucide,
     component::{
         ActiveTheme as _, IconName, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -20,6 +19,7 @@ use sshtabs_core::{
 
 use crate::{
     dialogs::{self, column, hint, keys, line},
+    icons::{Art, ArtButton as _},
     shared::{self, Shared},
 };
 
@@ -210,10 +210,10 @@ fn row(i: usize, row: &Row, cx: &App) -> Div {
 impl Render for KeyList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let top = line()
-            .child(Button::new("new-key").small().outline().icon(Lucide::Plus).label("New key").on_click(
+            .child(Button::new("new-key").small().outline().art_label(Art::New, "New key", true).on_click(
                 |_, window, cx| keys::generate(window, cx),
             ))
-            .child(Button::new("add-key").small().outline().icon(IconName::FolderOpen).label("Add from file").on_click(
+            .child(Button::new("add-key").small().outline().art_label(Art::FolderOpen, "Add from file", true).on_click(
                 |_, window, cx| dialogs::pick_file(window, cx, |path, window, cx| keys::add(path, false, None, window, cx)),
             ));
         let part = |stored: bool| {

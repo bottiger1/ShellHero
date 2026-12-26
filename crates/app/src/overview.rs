@@ -3,11 +3,10 @@
 use gpui_kit::{
     App, Entity, SharedString,
     component::{
-        ActiveTheme as _, Icon, Sizable as _,
+        ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         scroll::ScrollableElement as _,
     },
-    assets::IconName as Lucide,
     div, prelude::*, px,
 };
 use sshtabs_core::{
@@ -17,6 +16,7 @@ use sshtabs_core::{
 
 use crate::{
     dialogs::{column, hint, line},
+    icons::Art,
     shared::Shared,
     tab::{Status, TabView},
     tunnels::{live_row, named},
@@ -183,7 +183,7 @@ fn group(workspace: &Entity<Workspace>, i: usize, g: Group<Entity<TabView>>, cx:
                 .py_1p5()
                 .bg(theme.secondary)
                 .text_sm()
-                .child(Icon::new(Lucide::Server).small().text_color(theme.muted_foreground))
+                .child(Art::Server.draw())
                 .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(SharedString::from(g.title)))
                 .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(address(&g.server)))
                 .child(div().size_2().flex_none().rounded_full().bg(color))

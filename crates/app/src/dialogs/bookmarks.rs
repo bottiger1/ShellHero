@@ -16,7 +16,7 @@ use sshtabs_core::{
 };
 
 use super::{buttons, column, heading, hint, line, problem};
-use crate::{files::FilesView, shared::Shared};
+use crate::{files::FilesView, icons::{Art, ArtButton as _}, shared::Shared};
 
 struct Bookmarks {
     files: Entity<FilesView>,
@@ -138,7 +138,7 @@ impl Bookmarks {
         let (title, id) = if everywhere { ("All servers", "all") } else { ("This server", "this") };
         let marked = here.is_some_and(|h| all.iter().any(|b| b == h));
         let new = here.map(str::to_owned);
-        let button = Button::new((id, 0usize)).small().outline().icon(Lucide::Plus).label("Add");
+        let button = Button::new((id, 0usize)).small().outline().art_label(Art::New, "Add", !marked && new.is_some());
         let head = line().child(heading(title).flex_1()).child(button.disabled(marked || new.is_none()).on_click(
             cx.listener(move |this, _, _, cx| {
                 if let Some(new) = new.clone() {
@@ -165,7 +165,7 @@ impl Bookmarks {
         if let Some((_, input)) = self.editing.as_ref().filter(|(b, _)| *b == bookmark) {
             return line()
                 .child(div().flex_1().min_w_0().child(Input::new(input).small()))
-                .child(button(1).icon(Lucide::Check).tooltip("Save").on_click(
+                .child(button(1).art(Art::Done.draw(), true).tooltip("Save").on_click(
                     cx.listener(|this, _, window, cx| this.enter(window, cx)),
                 ))
                 .child(button(2).icon(IconName::Close).tooltip("Cancel").on_click(cx.listener(|this, _, _, cx| {
@@ -204,10 +204,10 @@ impl Bookmarks {
             .child(self.gap(everywhere, i + 1, 0.5, 0.5, cx));
         line()
             .child(name)
-            .child(button(1).icon(Lucide::Pencil).tooltip("Edit").on_click(
+            .child(button(1).art(Art::Edit.draw(), true).tooltip("Edit").on_click(
                 cx.listener(move |this, _, window, cx| this.edit(changed.clone(), window, cx)),
             ))
-            .child(button(2).icon(Lucide::Trash).tooltip("Remove").on_click(
+            .child(button(2).art(Art::Delete.draw(), true).tooltip("Remove").on_click(
                 cx.listener(move |this, _, _, cx| this.change_list(everywhere, cx, |all| all.retain(|b| *b != gone))),
             ))
     }

@@ -4,9 +4,8 @@ use std::collections::HashSet;
 
 use gpui_kit::{
     App, Context, Div, Entity, Render, SharedString, Subscription, UniformListScrollHandle, Window,
-    assets::IconName as Lucide,
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Input, InputEvent, InputState},
@@ -23,6 +22,7 @@ use sshtabs_core::{
 
 use crate::{
     dialogs::{self, column, hint, line},
+    icons::{Art, ArtButton as _},
     shared::Shared,
 };
 
@@ -199,7 +199,7 @@ impl Render for HostKeys {
         let count = chosen.len();
         let top = line()
             .child(div().flex_1().min_w_0().child(
-                Input::new(&self.search).small().prefix(IconName::Search).cleanable(true),
+                Input::new(&self.search).small().prefix(Art::Search.draw()).cleanable(true),
             ))
             .child(
                 Button::new("select").small().outline().label("Select").dropdown_caret(true).dropdown_menu(
@@ -283,7 +283,7 @@ impl HostKeys {
                 .truncate()
                 .child(fingerprint.clone())
                 .tooltip(move |window, cx| Tooltip::new(fingerprint.clone()).build(window, cx)),
-            Button::new(("remove", i)).ghost().xsmall().icon(Icon::new(Lucide::Trash)).tooltip("Remove").on_click(
+            Button::new(("remove", i)).ghost().xsmall().art(Art::Delete.draw(), true).tooltip("Remove").on_click(
                 cx.listener(move |this, _, window, cx| {
                     let title = format!("Remove the host key of {hosts}?");
                     this.remove(HashSet::from([remove.clone()]), title, window, cx);

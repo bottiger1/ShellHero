@@ -24,9 +24,11 @@ try {
     $out = New-Object Text.StringBuilder
     [void]$out.AppendLine("SshTabs uses these libraries. Their licence texts follow the list.`r`n")
     [void]$out.AppendLine("Ghostty (libghostty-vt)  -  MIT  -  https://github.com/ghostty-org/ghostty")
+    [void]$out.AppendLine("Material Icon Theme  -  MIT  -  https://github.com/material-extensions/vscode-material-icon-theme")
     $list | ForEach-Object { [void]$out.AppendLine($_) }
     $ghostty = Get-ChildItem 'third_party\ghostty-vt' -Recurse -File | Where-Object Name -match '^LICEN[CS]E'
     foreach ($file in $ghostty) { $texts[[IO.File]::ReadAllText($file.FullName).Trim()] = @('Ghostty (libghostty-vt)') }
+    $texts[[IO.File]::ReadAllText("$root\third_party\material-icon-theme\LICENSE").Trim()] = @('Material Icon Theme')
     foreach ($e in $texts.GetEnumerator()) {
         [void]$out.AppendLine("`r`n$('=' * 78)`r`n$($e.Value -join ', ')`r`n$('=' * 78)`r`n")
         [void]$out.AppendLine($e.Key)

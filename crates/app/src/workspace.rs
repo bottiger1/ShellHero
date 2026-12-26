@@ -21,7 +21,7 @@ use gpui_kit::{
 use sshtabs_core::store::{SavedTab, Server, TabKind, clean_folder, new_id};
 
 use crate::{
-    dialogs::{self, line, master::Unlock}, host_keys::HostKeys, key_list::{self, KeyList}, look, overview, platform,
+    dialogs::{self, line, master::Unlock}, host_keys::HostKeys, icons::{Art, ArtButton as _}, key_list::{self, KeyList}, look, overview, platform,
     shared::{self, Notice, Shared},
     tab::{self, Status, TabEvent, TabView},
     tunnels,
@@ -778,12 +778,12 @@ impl Workspace {
                         Status::Connected { .. } => theme.success,
                         Status::Closed(_) => theme.muted_foreground,
                     };
-                    (view.title(), if view.files.is_some() { Sign::Icon(Lucide::Folder, Some(color)) } else { Sign::Dot(color) })
+                    (view.title(), if view.files.is_some() { Sign::Folder(color) } else { Sign::Dot(color) })
                 }
-                OpenTab::Servers => ("Servers".into(), Sign::Icon(Lucide::Server, None)),
-                OpenTab::Tunnels => ("Tunnels".into(), Sign::Icon(Lucide::Cable, None)),
-                OpenTab::Keys(_) => ("Keys".into(), Sign::Icon(Lucide::KeyRound, None)),
-                OpenTab::HostKeys(_) => ("Host keys".into(), Sign::Icon(Lucide::FingerprintPattern, None)),
+                OpenTab::Servers => ("Servers".into(), Sign::Art(Art::Server)),
+                OpenTab::Tunnels => ("Tunnels".into(), Sign::Art(Art::Tunnels)),
+                OpenTab::Keys(_) => ("Keys".into(), Sign::Art(Art::Key)),
+                OpenTab::HostKeys(_) => ("Host keys".into(), Sign::Art(Art::HostKey)),
             };
             let (this, that, start, over) = (cx.entity(), cx.entity(), cx.entity(), cx.entity());
             let close = (!matches!(self.tabs[i], OpenTab::Servers)).then(|| {
@@ -828,27 +828,27 @@ impl Workspace {
     }
 
     fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let button = |id: &'static str, icon: Lucide, label: &'static str| {
-            Button::new(id).ghost().small().icon(icon).label(label)
+        let button = |id: &'static str, art: Art, label: &'static str| {
+            Button::new(id).ghost().small().art_label(art, label, true)
         };
         let buttons = line()
             .gap_1()
             // Windows moves the window with the rest of the bar, and would keep the clicks.
             .id("bar-buttons")
             .occlude()
-            .child(button("overview", Lucide::Cable, "Tunnels").on_click(
+            .child(button("overview", Art::Tunnels, "Tunnels").on_click(
                 cx.listener(|this, _, window, cx| this.open_tunnels(window, cx)),
             ))
-            .child(button("keys", Lucide::KeyRound, "Keys").on_click(
+            .child(button("keys", Art::Key, "Keys").on_click(
                 cx.listener(|this, _, window, cx| this.open_keys(window, cx)),
             ))
-            .child(button("host-keys", Lucide::FingerprintPattern, "Host keys").on_click(
+            .child(button("host-keys", Art::HostKey, "Host keys").on_click(
                 cx.listener(|this, _, window, cx| this.open_host_keys(window, cx)),
             ))
-            .child(button("settings", Lucide::Settings, "Settings").on_click(|_, window, cx| {
+            .child(button("settings", Art::Settings, "Settings").on_click(|_, window, cx| {
                 dialogs::settings::open(window, cx);
             }))
-            .child(button("about", Lucide::Info, "About").on_click(|_, window, cx| {
+            .child(button("about", Art::About, "About").on_click(|_, window, cx| {
                 dialogs::about::open(window, cx);
             }));
         title_bar(buttons, window, cx)
@@ -861,14 +861,14 @@ impl Workspace {
             let item = entry.item();
             let folder = item.is_folder();
             let icon = match (folder, entry.is_expanded()) {
-                (true, true) => Lucide::FolderOpen,
-                (true, false) => Lucide::Folder,
-                _ => Lucide::Server,
+                (true, true) => Art::FolderOpen,
+                (true, false) => Art::Folder,
+                _ => Art::Server,
             };
             let files = match Row::from_id(&item.id) {
                 Row::Server(id) => {
                     let this = this.clone();
-                    let button = Button::new(("files", i)).ghost().xsmall().icon(Lucide::Folder).tooltip("Files").on_click(
+                    let button = Button::new(("files", i)).ghost().xsmall().art(Art::Folder.draw(), true).tooltip("Files").on_click(
                         move |_, window, cx| {
                             // After this click is done, or the list takes the focus back.
                             let (this, id) = (this.clone(), id.clone());
@@ -919,7 +919,7 @@ impl Workspace {
                     .gap_2()
                     .pl(px(14. * entry.depth() as f32))
                     .text_sm()
-                    .child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
+                    .child(icon.draw())
                     .child(div().flex_1().min_w_0().truncate().child(item.label.clone()))
                     .children(files)
                     .on_mouse_down(MouseButton::Left, move |e, window, cx| {
@@ -944,12 +944,12 @@ impl Workspace {
                 line()
                     .p_2()
                     .child(div().flex_1().min_w_0().child(
-                        Input::new(&self.search).small().prefix(IconName::Search).cleanable(true),
+                        Input::new(&self.search).small().prefix(Art::Search.draw()).cleanable(true),
                     ))
-                    .child(Button::new("add").small().outline().icon(Lucide::Plus).label("New server").on_click(
+                    .child(Button::new("add").small().outline().art_label(Art::New, "New server", true).on_click(
                         |_, window, cx| dialogs::server::edit(Shared::settings(cx).new_server(), true, window, cx),
                     ))
-                    .child(Button::new("quick").small().outline().icon(Lucide::Zap).label("Quick connect").on_click(
+                    .child(Button::new("quick").small().outline().art_label(Art::Quick, "Quick connect", true).on_click(
                         cx.listener(|_, _, window, cx| Self::quick_connect(window, cx)),
                     )),
             )
@@ -1002,7 +1002,7 @@ impl Workspace {
             (Some((text, _)), _) => line()
                 .gap_1()
                 .text_color(theme.foreground)
-                .child(Icon::new(IconName::Check).xsmall().text_color(theme.success))
+                .child(Art::Done.draw())
                 .child(text.clone()),
             (None, Some(Status::Connecting)) => line().child("Connecting..."),
             (None, Some(Status::Closed(_))) => line().child("Not connected"),
@@ -1052,12 +1052,8 @@ impl Workspace {
             }))
             .children(place)
             .children(security.map(|(server, security)| {
-                let (icon, color) = if security.post_quantum() {
-                    (Lucide::ShieldCheck, theme.success)
-                } else {
-                    (Lucide::Lock, theme.muted_foreground)
-                };
-                Button::new("security").ghost().xsmall().icon(Icon::new(icon).text_color(color)).tooltip("Connection details").on_click(
+                let art = if security.post_quantum() { Art::Secure } else { Art::Lock };
+                Button::new("security").ghost().xsmall().art(art.draw(), true).tooltip("Connection details").on_click(
                     move |_, window, cx| dialogs::connection::open(server.clone(), security.clone(), window, cx),
                 )
             }))
@@ -1101,20 +1097,17 @@ impl Workspace {
 #[derive(Clone, Copy)]
 enum Sign {
     Dot(Hsla),
-    Icon(Lucide, Option<Hsla>),
+    /// Its colour tells whether the tab is connected.
+    Folder(Hsla),
+    Art(Art),
 }
 
 impl Sign {
     fn draw(self) -> gpui_kit::Div {
         match self {
             Sign::Dot(color) => div().size_2().flex_none().rounded_full().bg(color),
-            Sign::Icon(icon, color) => {
-                let icon = Icon::new(icon).xsmall();
-                div().flex_none().child(match color {
-                    Some(color) => icon.text_color(color),
-                    None => icon,
-                })
-            }
+            Sign::Folder(color) => div().flex_none().child(Icon::new(Lucide::Folder).xsmall().text_color(color)),
+            Sign::Art(art) => art.draw(),
         }
     }
 }
@@ -1205,7 +1198,7 @@ impl Render for DraggedFolder {
             .bg(cx.theme().popover)
             .text_color(cx.theme().popover_foreground)
             .text_sm()
-            .child(Icon::new(Lucide::Folder).small())
+            .child(Art::Folder.draw())
             .child(name)
     }
 }
