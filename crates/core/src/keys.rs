@@ -52,6 +52,8 @@ pub enum KeyError {
     Unreadable,
     #[error("this kind of key is not supported")]
     Unsupported,
+    #[error("{0}")]
+    Secret(#[from] crate::store::SecretError),
     #[error("cannot use {}: {source}", path.display())]
     Io { path: PathBuf, source: std::io::Error },
 }
@@ -167,7 +169,31 @@ pub fn inspect(path: &Path, passphrase: Option<&str>) -> Result<KeyPair, KeyErro
     }
 }
 
+/// Opens any key file: OpenSSH's, older ones and PuTTY's. The result has no passphrase.
+pub fn read_any(path: &Path, passphrase: Option<&str>) -> Result<KeyPair, KeyError> {
+    let passphrase = passphrase.filter(|p| !p.is_empty());
+    if is_ppk(path) { convert_ppk(path, passphrase, None) } else { load_private(path, passphrase).map(KeyPair::from) }
+}
+
 impl KeyPair {
+    pub fn from_text(text: &str) -> Result<Self, KeyError> {
+        PrivateKey::from_openssh(text.as_bytes()).map(Self::from).map_err(|_| KeyError::Unreadable)
+    }
+
+    /// OpenSSH's format.
+    pub fn private_text(&self) -> Result<Zeroizing<String>, KeyError> {
+        self.key.to_openssh(LineEnding::LF).map_err(|_| KeyError::Unsupported)
+    }
+
+    /// The same key, needing a passphrase if one is given.
+    pub fn with_passphrase(self, passphrase: Option<&str>) -> Result<Self, KeyError> {
+        protect(self.key, passphrase)
+    }
+
+    pub fn into_private(self) -> PrivateKey {
+        self.key
+    }
+
     /// The line that goes into a server's `authorized_keys`.
     pub fn public_line(&self) -> String {
         let mut public = self.key.public_key().clone();
@@ -193,7 +219,7 @@ impl KeyPair {
                 return Err(KeyError::Exists(p.into()));
             }
         }
-        let text = self.key.to_openssh(LineEnding::LF).map_err(|_| KeyError::Unsupported)?;
+        let text = self.private_text()?;
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(|source| KeyError::Io { path: dir.into(), source })?;
         }

@@ -67,6 +67,7 @@ fn main() {
     if let Err(e) = store.take_over_host_keys(&ssh) {
         tell(&format!("The server keys you accepted before could not be read from {}: {e}\n\nSshTabs will ask about each server again.", ssh.0.display()));
     }
+    store.unlock_remembered();
     // Finds out now, rather than after something was typed.
     if let Err(e) = store.save() {
         tell(&format!(

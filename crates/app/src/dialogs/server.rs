@@ -1,6 +1,6 @@
 //! Adding and editing a saved server.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, rc::Rc};
 
 use gpui_kit::{
     App, Context, Entity, Render, Window,
@@ -31,6 +31,8 @@ struct ServerForm {
     username: Entity<InputState>,
     password: SecretField,
     key: usize,
+    /// The id of a stored key.
+    stored: Option<String>,
     key_path: Entity<InputState>,
     passphrase: SecretField,
     proxy: bool,
@@ -56,9 +58,10 @@ fn open(mut server: Server, title: &'static str, defaults: bool, window: &mut Wi
     if server.key == KeyChoice::None {
         (server.key, server.use_key) = (KeyChoice::Default, false);
     }
-    let (key, path) = match &server.key {
-        KeyChoice::Path(p) => (1, p.display().to_string()),
-        _ => (0, String::new()),
+    let (key, stored, path) = match &server.key {
+        KeyChoice::Stored(id) => (1, Some(id.clone()), String::new()),
+        KeyChoice::Path(p) => (2, None, p.display().to_string()),
+        _ => (0, None, String::new()),
     };
     let proxy = server.proxy.clone().unwrap_or(Proxy { port: 1080, ..Default::default() });
     let form = ServerForm {
@@ -69,6 +72,7 @@ fn open(mut server: Server, title: &'static str, defaults: bool, window: &mut Wi
         username: text(&server.username, "Asked when connecting", window, cx),
         password: SecretField::new(server.password.clone(), window, cx),
         key,
+        stored,
         key_path: text(&path, "Path to an OpenSSH private key", window, cx),
         passphrase: SecretField::new(server.key_passphrase.clone(), window, cx),
         proxy: server.proxy.is_some(),
@@ -97,7 +101,7 @@ pub fn key_file(text: &str) -> Result<PathBuf, String> {
         return Err("Choose a private key file.".into());
     }
     if is_ppk(&path) {
-        return Err("This is a PuTTY key (.ppk). Use Browse to choose it and convert it.".into());
+        return Err("This is a PuTTY key (.ppk). Use Browse to add it.".into());
     }
     if !path.is_file() {
         return Err(format!("There is no key file at {}.", path.display()));
@@ -124,9 +128,14 @@ impl ServerForm {
         s.username = value(&self.username, cx);
         s.password = self.password.read(cx)?;
         s.key = match self.key {
-            1 if s.use_key => KeyChoice::Path(key_file(&value(&self.key_path, cx))?),
+            1 => match &self.stored {
+                Some(id) if !s.use_key || Shared::get(cx).store.key(id).is_some() => KeyChoice::Stored(id.clone()),
+                None if !s.use_key => KeyChoice::Default,
+                _ => return Err("Choose one of the stored keys.".into()),
+            },
+            2 if s.use_key => KeyChoice::Path(key_file(&value(&self.key_path, cx))?),
             // Not used now, so it need not be there yet.
-            1 if !value(&self.key_path, cx).is_empty() => KeyChoice::Path(value(&self.key_path, cx).into()),
+            2 if !value(&self.key_path, cx).is_empty() => KeyChoice::Path(value(&self.key_path, cx).into()),
             _ => KeyChoice::Default,
         };
         s.key_passphrase = self.passphrase.read(cx)?;
@@ -181,13 +190,37 @@ impl ServerForm {
     }
 }
 
-/// A key path with a button that also takes care of .ppk files.
-pub fn key_row(id: &'static str, input: &Entity<InputState>) -> impl IntoElement + use<> {
+/// A list of the stored keys.
+pub fn stored_row(
+    id: &'static str,
+    chosen: Option<&String>,
+    pick: impl Fn(String, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let store = &Shared::get(cx).store;
+    if store.keys.is_empty() {
+        return hint("There are none yet. Add them in the Keys tab.", cx).into_any_element();
+    }
+    let (ids, names): (Vec<_>, Vec<_>) = store.keys.iter().map(|k| (k.id.clone(), k.name.clone().into())).unzip();
+    let current = chosen.and_then(|id| store.key(id)).map_or("Choose".into(), |k| k.name.clone());
+    line().child(dropdown(id, current, names, move |i, window, cx| pick(ids[i].clone(), window, cx))).into_any_element()
+}
+
+/// A key path with a button. A .ppk cannot be used as it is, so it is stored instead.
+pub fn key_row(
+    id: &'static str,
+    input: &Entity<InputState>,
+    stored: impl Fn(String, &mut Window, &mut App) + 'static,
+) -> gpui_kit::Div {
+    let stored = Rc::new(stored);
     let target = input.clone();
     line().child(div().flex_1().child(Input::new(input).small())).child(
         Button::new(id).small().outline().label("Browse...").on_click(move |_, window, cx| {
-            let target = target.clone();
-            super::keys::choose(window, cx, move |path, window, cx| {
+            let (target, stored) = (target.clone(), stored.clone());
+            super::pick_file(window, cx, move |path, window, cx| {
+                if is_ppk(&path) {
+                    return super::keys::add(path, false, Some(stored), window, cx);
+                }
                 let path = path.display().to_string();
                 target.update(cx, |input, cx| input.set_value(path, window, cx));
             });
@@ -200,8 +233,10 @@ impl Render for ServerForm {
         let this = cx.entity();
         let store = &Shared::get(cx).store;
         let folders: Vec<_> = store.all_folders().into_iter().map(Into::into).collect();
-        let default_key = match &store.settings.default_key {
-            Some(path) => format!("The default key is {}.", path.display()),
+        let settings = &store.settings;
+        let stored = settings.default_stored_key.as_ref().and_then(|id| store.key(id)).map(|k| k.name.clone());
+        let default_key = match stored.or(settings.default_key.as_ref().map(|p| p.display().to_string())) {
+            Some(name) => format!("The default key is {name}."),
             None => "No default key is set yet. You can choose one in Settings.".into(),
         };
         let small = |input: &Entity<InputState>| Input::new(input).small();
@@ -265,13 +300,31 @@ impl Render for ServerForm {
             .child(row(
                 "Private key",
                 line()
-                    .child(choices("key", &["Use default", "This key"], self.key, pick(|f, i| f.key = i)))
+                    .child(choices("key", &["Use default", "Stored key", "Key file"], self.key, pick(|f, i| f.key = i)))
                     .child(div().flex_1())
                     .child(tick("use-key", "Auto fill", self.server.use_key, |s| &mut s.use_key)),
             ));
         form = match self.key {
             0 => form.child(row("", hint(default_key, cx))),
-            1 => form.child(row("", key_row("browse-key", &self.key_path))).child(row(
+            1 => {
+                let this = this.clone();
+                let pick = move |id, _: &mut Window, cx: &mut App| {
+                    this.update(cx, |this: &mut Self, cx| {
+                        this.stored = Some(id);
+                        cx.notify();
+                    });
+                };
+                form.child(row("", stored_row("stored-key", self.stored.as_ref(), pick, cx)))
+            }
+            2 => form.child(row("", key_row("browse-key", &self.key_path, {
+                let this = this.clone();
+                move |id, _, cx| {
+                    this.update(cx, |this: &mut Self, cx| {
+                        (this.key, this.stored) = (1, Some(id));
+                        cx.notify();
+                    });
+                }
+            }))).child(row(
                 "Key passphrase",
                 self.passphrase.draw("forget-passphrase", |f: &mut Self| &mut f.passphrase, cx),
             )),

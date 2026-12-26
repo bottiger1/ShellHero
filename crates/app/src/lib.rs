@@ -2,6 +2,7 @@ pub mod dialogs;
 pub mod errors;
 pub mod host_keys;
 pub mod icons;
+pub mod key_list;
 pub mod look;
 pub mod overview;
 pub mod platform;

@@ -1,5 +1,7 @@
 //! Saved servers, settings and themes, kept as JSON in one file.
 
+mod key;
+mod master;
 mod secret;
 mod theme;
 
@@ -12,6 +14,8 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
+pub use key::StoredKey;
+pub use master::{Master, MasterError};
 pub use secret::{Secret, SecretError};
 pub use theme::{DEFAULT_THEME, Theme, built_in};
 
@@ -33,6 +37,8 @@ pub enum KeyChoice {
     #[default]
     Default,
     Path(PathBuf),
+    /// The id of a [`StoredKey`].
+    Stored(String),
     None,
 }
 
@@ -151,6 +157,8 @@ pub enum Drawing {
 #[serde(default)]
 pub struct Settings {
     pub default_key: Option<PathBuf>,
+    /// The id of a [`StoredKey`]. Goes before `default_key`.
+    pub default_stored_key: Option<String>,
     pub default_key_passphrase: Option<Secret>,
     pub post_quantum: PqMode,
     /// Names of encryption, key exchange, integrity and server key methods never to use.
@@ -176,6 +184,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             default_key: None,
+            default_stored_key: None,
             default_key_passphrase: None,
             post_quantum: PqMode::Prefer,
             rejected_methods: Vec::new(),
@@ -230,6 +239,9 @@ struct DataFile {
     folders_arranged: bool,
     servers: Vec<Server>,
     themes: Vec<Theme>,
+    keys: Vec<StoredKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    master: Option<Master>,
     /// Missing until they were taken over from OpenSSH.
     host_keys: Option<Vec<HostKey>>,
     /// That failed, and is tried again at the next start.
@@ -262,6 +274,10 @@ pub struct Store {
     pub folders_arranged: bool,
     /// The user's own themes. See [`Store::themes`] for all of them.
     pub custom_themes: Vec<Theme>,
+    pub keys: Vec<StoredKey>,
+    master: Option<Master>,
+    /// Set when the previous copy must not survive the next save.
+    replace_backup: bool,
     /// Which servers were accepted. Connections add to it by themselves.
     pub known_hosts: KnownHosts,
     own_host_keys: bool,
@@ -377,6 +393,9 @@ impl Store {
             folders: data.folders,
             folders_arranged: data.folders_arranged,
             custom_themes: data.themes,
+            keys: data.keys,
+            master: data.master,
+            replace_backup: false,
             own_host_keys: data.host_keys.is_some() && !data.host_keys_pending,
             known_hosts: KnownHosts::new(data.host_keys.unwrap_or_default()),
             extra: data.extra,
@@ -407,12 +426,18 @@ impl Store {
 
     /// Writes the file if anything changed, keeping one previous copy.
     pub fn save(&mut self) -> Result<(), StoreError> {
+        // A form that was open while the master password changed may bring back old copies.
+        if !self.is_locked() {
+            let _ = self.seal_again();
+        }
         let data = DataFile {
             settings: self.settings.clone(),
             folders: self.folders.clone(),
             folders_arranged: self.folders_arranged,
             servers: self.servers.clone(),
             themes: self.custom_themes.clone(),
+            keys: self.keys.clone(),
+            master: self.master.clone(),
             host_keys: Some(self.known_hosts.all()).filter(|all| self.own_host_keys || !all.is_empty()),
             host_keys_pending: !self.own_host_keys && !self.known_hosts.all().is_empty(),
             extra: self.extra.clone(),
@@ -428,8 +453,120 @@ impl Store {
             replace(&with_suffix(&file, ".bak"), previous).map_err(io)?;
         }
         replace(&file, &text).map_err(io)?;
+        if self.replace_backup {
+            replace(&with_suffix(&file, ".bak"), &text).map_err(io)?;
+            self.replace_backup = false;
+        }
         self.saved = Some(text);
         Ok(())
+    }
+
+    pub fn key(&self, id: &str) -> Option<&StoredKey> {
+        self.keys.iter().find(|k| k.id == id)
+    }
+
+    /// Whether another key has this name.
+    pub fn key_name_taken(&self, name: &str, id: &str) -> bool {
+        self.keys.iter().any(|k| k.id != id && k.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn master(&self) -> Option<&Master> {
+        self.master.as_ref()
+    }
+
+    /// Whether the master password is needed before saved secrets can be used.
+    pub fn is_locked(&self) -> bool {
+        self.master.is_some() && !master::is_open()
+    }
+
+    fn secrets(&mut self) -> impl Iterator<Item = &mut Option<Secret>> {
+        let servers = self.servers.iter_mut().chain(&mut self.settings.server_defaults).flat_map(|s| {
+            let proxy = s.proxy.as_mut().map(|p| &mut p.password);
+            [&mut s.password, &mut s.key_passphrase].into_iter().chain(proxy)
+        });
+        servers.chain([&mut self.settings.default_key_passphrase]).chain(self.keys.iter_mut().map(|k| &mut k.secret))
+    }
+
+    /// Encrypts every secret the way new ones are. Those that cannot be read stay as they are.
+    fn seal_again(&mut self) -> Result<(), MasterError> {
+        let mut fresh = Vec::new();
+        for s in self.secrets() {
+            let plain = s.as_ref().filter(|s| s.needs_master() != master::seals()).and_then(|s| s.reveal().ok());
+            fresh.push(plain.map(|p| Secret::new(&p)).transpose().map_err(|_| MasterError::Failed)?);
+        }
+        for (old, new) in self.secrets().zip(fresh) {
+            if new.is_some() {
+                *old = new;
+            }
+        }
+        Ok(())
+    }
+
+    /// Protects all saved secrets with a password.
+    pub fn set_master(&mut self, password: &str, ask_always: bool) -> Result<(), MasterError> {
+        let master = Master::create(password, ask_always)?;
+        if let Err(e) = self.seal_again() {
+            master::retire();
+            return Err(e);
+        }
+        self.master = Some(master);
+        // It has the secrets without the password.
+        self.replace_backup = true;
+        Ok(())
+    }
+
+    pub fn change_master(&mut self, password: &str) -> Result<(), MasterError> {
+        self.replace_backup = true;
+        self.master.as_mut().map_or(Ok(()), |m| m.change(password))
+    }
+
+    pub fn set_ask_always(&mut self, on: bool) -> Result<(), MasterError> {
+        self.replace_backup = true;
+        self.master.as_mut().map_or(Ok(()), |m| m.set_ask_always(on))
+    }
+
+    /// Goes back to Windows' own encryption.
+    pub fn remove_master(&mut self) -> Result<(), MasterError> {
+        if self.is_locked() {
+            return Err(MasterError::Failed);
+        }
+        master::retire();
+        self.seal_again()?;
+        self.master = None;
+        Ok(())
+    }
+
+    pub fn unlock(&mut self, password: &str) -> Result<(), MasterError> {
+        self.master.as_mut().map_or(Ok(()), |m| m.unlock(password))
+    }
+
+    /// Unlocks if this PC remembers the master password.
+    pub fn unlock_remembered(&self) -> bool {
+        self.master.as_ref().is_some_and(Master::unlock_remembered)
+    }
+
+    /// For a forgotten master password: gives up everything that needs it.
+    pub fn give_up_secrets(&mut self) {
+        for s in self.secrets().filter(|s| s.as_ref().is_some_and(Secret::needs_master)) {
+            *s = None;
+        }
+        self.keys.retain(|k| k.secret.is_some());
+        self.settings.default_stored_key = None;
+        self.master = None;
+    }
+
+    /// Uses a stored key wherever this file was used.
+    pub fn use_stored_key(&mut self, file: &Path, id: &str) {
+        let settings = &mut self.settings;
+        if settings.default_key.as_deref() == Some(file) {
+            settings.default_stored_key = Some(id.into());
+            (settings.default_key, settings.default_key_passphrase) = (None, None);
+        }
+        for s in self.servers.iter_mut().chain(&mut settings.server_defaults) {
+            if matches!(&s.key, KeyChoice::Path(p) if p == file) {
+                (s.key, s.key_passphrase) = (KeyChoice::Stored(id.into()), None);
+            }
+        }
     }
 
     pub fn dir(&self) -> &Path {

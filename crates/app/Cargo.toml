@@ -15,6 +15,7 @@ windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dw
 zeroize.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 anyhow.workspace = true
 async-channel = "2"
 portable-pty = "0.9"

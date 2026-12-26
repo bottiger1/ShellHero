@@ -567,7 +567,7 @@ pub fn apply(
     let fresh = Settings::default();
     let settings = &mut store.settings;
     let default_key = plan.default_key.as_deref().and_then(&mut key);
-    if settings.default_key.is_none() {
+    if settings.default_key.is_none() && settings.default_stored_key.is_none() {
         settings.default_key = default_key.clone();
     }
     if settings.font == fresh.font && settings.font_size == fresh.font_size {

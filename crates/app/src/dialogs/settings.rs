@@ -16,7 +16,7 @@ use sshtabs_core::{
 
 use super::{
     SecretField, buttons, cancel, choices, column, dropdown, hint, line, problem, row,
-    server::{key_file, key_row}, text, themes::ThemeEditor, value,
+    server::{key_file, key_row, stored_row}, text, themes::ThemeEditor, value,
 };
 use crate::{
     shared::Shared,
@@ -40,6 +40,8 @@ const DRAWING: usize = 4;
 struct SettingsForm {
     page: usize,
     settings: Settings,
+    /// Nothing, a stored key or a file.
+    key_from: usize,
     key: Entity<InputState>,
     passphrase: SecretField,
     font: Entity<InputState>,
@@ -69,7 +71,8 @@ pub fn open(window: &mut Window, cx: &mut App) {
     let key = s.default_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let form = SettingsForm {
         page: LOGIN,
-        key: text(&key, "None", window, cx),
+        key_from: if s.default_stored_key.is_some() { 1 } else if s.default_key.is_some() { 2 } else { 0 },
+        key: text(&key, "Path to an OpenSSH private key", window, cx),
         passphrase: SecretField::new(s.default_key_passphrase.clone(), window, cx),
         font: text(&s.font, "Consolas", window, cx),
         font_size: text(&s.font_size.to_string(), "11", window, cx),
@@ -108,8 +111,19 @@ impl SettingsForm {
     fn read(&self, cx: &App) -> Result<Settings, (usize, String)> {
         let mut s = self.settings.clone();
         let on = |page| move |e| (page, e);
-        let key = value(&self.key, cx);
-        s.default_key = if key.is_empty() { None } else { Some(key_file(&key).map_err(on(LOGIN))?) };
+        match self.key_from {
+            0 => (s.default_stored_key, s.default_key) = (None, None),
+            1 => {
+                if s.default_stored_key.as_ref().is_none_or(|id| Shared::get(cx).store.key(id).is_none()) {
+                    return Err((LOGIN, "Choose one of the stored keys.".into()));
+                }
+                s.default_key = None;
+            }
+            _ => {
+                s.default_stored_key = None;
+                s.default_key = Some(key_file(&value(&self.key, cx)).map_err(on(LOGIN))?);
+            }
+        }
         s.default_key_passphrase = self.passphrase.read(cx).map_err(on(LOGIN))?;
         s.keepalive_seconds = number(&value(&self.keepalive, cx), "The keepalive", 0, 3600).map_err(on(CONNECTION))?;
         let font = value(&self.font, cx);
@@ -271,12 +285,53 @@ impl Render for SettingsForm {
         };
         let restart = self.settings.drawing != Shared::settings(cx).drawing;
         let form = match self.page {
-            LOGIN => column()
-                .child(row("Default key", key_row("browse-default", &self.key)))
-                .child(row(
-                    "Key passphrase",
-                    self.passphrase.draw("forget-default", |f: &mut Self| &mut f.passphrase, cx),
-                )),
+            LOGIN => {
+                let from = this.clone();
+                let form = column().child(row(
+                    "Default key",
+                    choices("default-from", &["None", "Stored key", "Key file"], self.key_from, move |i, _, cx| {
+                        from.update(cx, |this, cx| {
+                            this.key_from = i;
+                            cx.notify();
+                        });
+                    }),
+                ));
+                let picked = this.clone();
+                let pick = move |id, _: &mut Window, cx: &mut App| {
+                    picked.update(cx, |this: &mut Self, cx| {
+                        (this.key_from, this.settings.default_stored_key) = (1, Some(id));
+                        cx.notify();
+                    });
+                };
+                let form = match self.key_from {
+                    0 => form,
+                    1 => form.child(row("", stored_row("stored-default", self.settings.default_stored_key.as_ref(), pick, cx))),
+                    _ => form.child(row("", key_row("browse-default", &self.key, pick))).child(row(
+                        "Key passphrase",
+                        self.passphrase.draw("forget-default", |f: &mut Self| &mut f.passphrase, cx),
+                    )),
+                };
+                let master = Shared::get(cx).store.master().map(|m| m.ask_always);
+                let button = |id, label| Button::new(id).small().outline().label(label);
+                form.child(row(
+                    "Master password",
+                    line()
+                        .child(
+                            button("master", if master.is_some() { "Change..." } else { "Set..." })
+                                .on_click(|_, window, cx| super::master::edit(window, cx)),
+                        )
+                        .when(master.is_some(), |line| {
+                            line.child(
+                                button("no-master", "Remove...").on_click(|_, window, cx| super::master::remove(window, cx)),
+                            )
+                        }),
+                ))
+                .children(master.map(|always| {
+                    row("Ask for it", choices("ask-master", &super::master::ASK, usize::from(!always), |i, _, cx| {
+                        super::master::ask_always(i == 0, cx);
+                    }))
+                }))
+            }
             SERVERS => column()
                 .child(row(
                     "New servers",

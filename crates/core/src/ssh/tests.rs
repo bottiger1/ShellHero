@@ -268,7 +268,7 @@ pub(crate) fn options(server: &TestServer) -> Options {
         host: "127.0.0.1".into(),
         port: server.port,
         password: Some(Secret::new(PASSWORD).unwrap()),
-        ..Options::new(&Server { username: "me".into(), ..Default::default() }, &Settings::default(), &KnownHosts::default())
+        ..Options::new(&Server { username: "me".into(), ..Default::default() }, &Settings::default(), &[], &KnownHosts::default())
     }
 }
 
@@ -375,6 +375,34 @@ net_test!(password_shell_resize_and_exit, {
     assert_eq!(tab.closed().await, End::normal("The session ended (exit status 3)."));
 });
 
+net_test!(stored_key_logs_in, {
+    let key = keys::generate(keys::KeyKind::Ed25519, "", None).unwrap();
+    let server = TestServer::start(Setup {
+        methods: vec![MethodKind::PublicKey],
+        login_key: Some(PublicKey::from_openssh(&key.public_line()).unwrap()),
+        ..Default::default()
+    })
+    .await;
+    let stored = [StoredKey::new("mine", &key).unwrap()];
+    let choose = |id: &str| {
+        let one = Server { key: KeyChoice::Stored(id.into()), ..Default::default() };
+        Options::new(&one, &Settings::default(), &stored, &KnownHosts::default()).key
+    };
+    Tab::open(&server, |o| o.key = choose(&stored[0].id)).connected().await;
+    let settings = Settings { default_stored_key: Some(stored[0].id.clone()), default_key: Some("x".into()), ..Default::default() };
+    let default = Options::new(&Server::default(), &settings, &stored, &KnownHosts::default()).key;
+    assert!(matches!(default, Some(LoginKey::Stored(k)) if k == stored[0]));
+
+    let mut tab = Tab::open(&server, |o| o.key = choose("gone"));
+    loop {
+        match tab.next().await {
+            Event::Notice(text) if text.contains("deleted") => break,
+            Event::Closed(end) => panic!("{end:?}"),
+            _ => {}
+        }
+    }
+});
+
 net_test!(key_login_with_and_without_passphrase, {
     for pass in [None, Some("open sesame")] {
         for kind in [keys::KeyKind::Ed25519, keys::KeyKind::Rsa4096] {
@@ -389,7 +417,7 @@ net_test!(key_login_with_and_without_passphrase, {
             let mut tab = Tab::open(&server, |o| {
                 let path = keys_dir.path().join("id");
                 key.save_new(&path).unwrap();
-                o.key = Some(path);
+                o.key = Some(LoginKey::File(path));
             });
             if let Some(pass) = pass {
                 assert_eq!(tab.answer("wrong").await, "Passphrase for the key id|Passphrase");
@@ -402,7 +430,7 @@ net_test!(key_login_with_and_without_passphrase, {
 
 net_test!(missing_key_falls_back_to_password, {
     let server = TestServer::start(Setup { methods: vec![MethodKind::PublicKey, MethodKind::Password], ..Default::default() }).await;
-    let mut tab = Tab::open(&server, |o| o.key = Some("C:/nowhere/id".into()));
+    let mut tab = Tab::open(&server, |o| o.key = Some(LoginKey::File("C:/nowhere/id".into())));
     assert!(matches!(tab.next().await, Event::Notice(t) if t.contains("was not used")));
     tab.connected().await;
 });
@@ -480,7 +508,7 @@ net_test!(saved_password_is_not_sent_as_the_code_after_a_key, {
     let mut tab = Tab::open(&server, |o| {
         let path = keys_dir.path().join("id");
         key.save_new(&path).unwrap();
-        o.key = Some(path);
+        o.key = Some(LoginKey::File(path));
     });
     assert_eq!(tab.answer("123456").await, "Log in as me|One-time code:");
     tab.connected().await;
@@ -563,15 +591,15 @@ fn automatic_login_can_be_turned_off_without_losing_anything() {
         ..Default::default()
     };
     let settings = Settings { default_key: Some("default".into()), ..Default::default() };
-    let o = Options::new(&server, &settings, &KnownHosts::default());
+    let o = Options::new(&server, &settings, &[], &KnownHosts::default());
     assert!(o.user == "me" && o.password.is_some() && o.key.is_some() && o.passphrase.is_some());
-    let o = Options::new(&Server { fill_username: false, ..server.clone() }, &settings, &KnownHosts::default());
+    let o = Options::new(&Server { fill_username: false, ..server.clone() }, &settings, &[], &KnownHosts::default());
     assert!(o.user.is_empty() && o.password.is_some() && o.key.is_some());
-    let o = Options::new(&Server { fill_password: false, ..server.clone() }, &settings, &KnownHosts::default());
+    let o = Options::new(&Server { fill_password: false, ..server.clone() }, &settings, &[], &KnownHosts::default());
     assert!(o.user == "me" && o.password.is_none() && o.key.is_some());
-    let o = Options::new(&Server { use_key: false, ..server.clone() }, &settings, &KnownHosts::default());
+    let o = Options::new(&Server { use_key: false, ..server.clone() }, &settings, &[], &KnownHosts::default());
     assert!(o.user == "me" && o.password.is_some() && o.key.is_none() && o.passphrase.is_none());
-    let o = Options::new(&Server { use_key: false, key: KeyChoice::Default, ..server }, &settings, &KnownHosts::default());
+    let o = Options::new(&Server { use_key: false, key: KeyChoice::Default, ..server }, &settings, &[], &KnownHosts::default());
     assert!(o.key.is_none());
 }
 

@@ -4,6 +4,7 @@ pub mod about;
 pub mod connection;
 pub mod import;
 pub mod keys;
+pub mod master;
 pub mod methods;
 pub mod server;
 pub mod settings;

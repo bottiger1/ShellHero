@@ -10,7 +10,8 @@ A simple tabbed SSH client for Windows, made to replace putty-nd. The terminal i
 - Defaults for new servers, and quick connect without saving
 - Address, ping and packet loss in the status line
 - A list of accepted server keys, with clean-up of unused ones
-- Makes keys and converts PuTTY's .ppk files
+- Keeps private keys: makes them, takes over OpenSSH and PuTTY .ppk files, and exports them for OpenSSH
+- An optional master password for saved passwords and keys
 - Imports servers from putty-nd without changing it
 - Colour themes for the whole program, frame rate limits, drawing with the graphics card or the CPU
 
@@ -32,8 +33,9 @@ program is kept as `SshTabs.old.exe` until the next build.
 | Errors, if there were any | `SshTabs.log` beside the program |
 | New and converted keys | `%USERPROFILE%\.ssh` |
 
-Passwords are encrypted by Windows for your account, so they cannot be read on another PC. Copy
-`SshTabs.json` along with the program to take the servers with you, and type the passwords again there.
+Passwords and private keys are encrypted by Windows for your account, so they cannot be read on another
+PC. Set a master password (Settings > Login) to take them with you: then copying `SshTabs.json` along
+with the program is enough. A forgotten master password cannot be recovered.
 
 The first version kept its files in `%APPDATA%\SshTabs`. They are taken over at the first start and left
 where they are. The same goes for what `%USERPROFILE%\.ssh\known_hosts` says about the saved servers.

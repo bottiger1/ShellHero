@@ -1,6 +1,6 @@
 //! Proving who the user is: key first, then the saved password, then questions.
 
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use russh::{
     MethodKind, MethodSet,
@@ -10,7 +10,7 @@ use russh::{
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use super::{Client, End, Events, Prompt, Question, clean};
+use super::{Client, End, Events, LoginKey, Prompt, Question, clean};
 use crate::{
     keys::{KeyError, load_private},
     store::Secret,
@@ -21,7 +21,7 @@ const TRIES: usize = 3;
 pub(super) struct Login {
     pub user: String,
     pub password: Option<Secret>,
-    pub key: Option<PathBuf>,
+    pub key: Option<LoginKey>,
     pub passphrase: Option<Secret>,
 }
 
@@ -50,7 +50,23 @@ async fn ask_hidden(events: &Events, title: &str, text: &str) -> Result<Zeroizin
 
 /// `Ok(None)` means carrying on without the key, after telling the user why.
 async fn open_key(login: &Login, events: &Events) -> Result<Option<PrivateKey>, End> {
-    let Some(path) = &login.key else { return Ok(None) };
+    let path = match &login.key {
+        None => return Ok(None),
+        Some(LoginKey::Gone) => {
+            events.notice("The private key chosen for this server was deleted.".into()).await;
+            return Ok(None);
+        }
+        Some(LoginKey::Stored(key)) => {
+            return match key.open() {
+                Ok(pair) => Ok(Some(pair.into_private())),
+                Err(e) => {
+                    events.notice(format!("Private key {} was not used: {e}.", key.name)).await;
+                    Ok(None)
+                }
+            };
+        }
+        Some(LoginKey::File(path)) => path,
+    };
     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut passphrase = match login.passphrase.as_ref().map(Secret::reveal) {
         Some(Ok(p)) => Some(p),

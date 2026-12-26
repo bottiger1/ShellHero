@@ -21,7 +21,7 @@ use gpui_kit::{
 use sshtabs_core::store::{Server, clean_folder, new_id};
 
 use crate::{
-    dialogs::{self, keys::KeysForm, line}, host_keys::HostKeys, look, overview, platform,
+    dialogs::{self, line, master::Unlock}, host_keys::HostKeys, key_list::{self, KeyList}, look, overview, platform,
     shared::{self, Notice, Shared},
     tab::{self, Status, TabEvent, TabView},
     tunnels,
@@ -58,7 +58,7 @@ enum OpenTab {
     Servers,
     /// The list of all tunnels.
     Tunnels,
-    Keys(Entity<KeysForm>),
+    Keys(Entity<KeyList>),
     HostKeys(Entity<HostKeys>),
     Terminal { view: Entity<TabView>, _events: Subscription },
 }
@@ -86,6 +86,8 @@ pub struct Workspace {
     focus: FocusHandle,
     /// Shown in the status line until the task ends.
     notice: Option<(SharedString, Task<()>)>,
+    /// Shown instead of everything else until the master password is typed.
+    unlock: Option<Entity<Unlock>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -220,6 +222,17 @@ fn save(cx: &mut App, f: impl FnOnce(&mut sshtabs_core::store::Store)) {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let this = cx.weak_entity();
+        let unlock = Shared::get(cx).store.is_locked().then(|| {
+            cx.new(|cx| {
+                Unlock::new(window, cx, move |window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.unlock = None;
+                        this.select(this.active, window, cx);
+                    });
+                })
+            })
+        });
         let tree = cx.new(|cx| TreeState::new(cx));
         let subscriptions = vec![
             cx.subscribe(&search, |this, _, e: &InputEvent, cx| {
@@ -307,6 +320,7 @@ impl Workspace {
             closed_folders: HashSet::new(),
             focus: cx.focus_handle(),
             notice: None,
+            unlock,
             _subscriptions: subscriptions,
         };
         this.fill_tree(cx);
@@ -339,7 +353,7 @@ impl Workspace {
 
     fn open_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.tabs.iter().position(|t| matches!(t, OpenTab::Keys(_))).unwrap_or_else(|| {
-            self.tabs.push(OpenTab::Keys(dialogs::keys::page(window, cx)));
+            self.tabs.push(OpenTab::Keys(key_list::page(cx)));
             self.tabs.len() - 1
         });
         self.select(index, window, cx);
@@ -1216,6 +1230,11 @@ fn new_folder(parent: &str, window: &mut Window, cx: &mut App) {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(unlock) = &self.unlock {
+            let theme = cx.theme();
+            let page = div().size_full().bg(theme.background).text_color(theme.foreground);
+            return page.child(unlock.clone()).into_any_element();
+        }
         let content = div().flex_1().min_h_0().map(|area| match self.tabs.get(self.active) {
             Some(OpenTab::Terminal { view, .. }) => area.child(view.clone()),
             Some(OpenTab::Keys(form)) => area.child(form.clone()),
@@ -1261,6 +1280,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Smaller, _, cx| this.zoom(-1., cx)))
             .on_action(cx.listener(|this, _: &NormalSize, _, cx| this.zoom(0., cx)))
             .child(main)
+            .into_any_element()
     }
 }
 

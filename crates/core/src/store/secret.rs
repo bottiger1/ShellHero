@@ -1,4 +1,4 @@
-//! Passwords and passphrases, encrypted by Windows for the current user.
+//! Passwords and private keys, encrypted by Windows for the current user or with the master password.
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,12 @@ use windows::Win32::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-/// An encrypted secret. Only this Windows account on this PC can reveal it.
+use super::master;
+
+/// What is encrypted with the master password starts with this, which base64 cannot contain.
+const MASTER: &str = "m1:";
+
+/// An encrypted secret. Without a master password only this Windows account on this PC can reveal it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Secret(String);
@@ -21,6 +26,8 @@ pub enum SecretError {
     Protect(windows::core::Error),
     #[error("this saved password cannot be read. It was probably saved by another Windows account or on another PC")]
     Reveal,
+    #[error("it is locked with the master password")]
+    Locked,
 }
 
 impl std::fmt::Debug for Secret {
@@ -48,7 +55,20 @@ unsafe fn take(out: CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
 }
 
 impl Secret {
+    /// Uses the master password when there is one.
     pub fn new(plain: &str) -> Result<Self, SecretError> {
+        match master::seal(plain.as_bytes()) {
+            Some(sealed) => Ok(Self(format!("{MASTER}{}", BASE64_STANDARD.encode(sealed)))),
+            None => Self::by_windows(plain),
+        }
+    }
+
+    pub fn needs_master(&self) -> bool {
+        self.0.starts_with(MASTER)
+    }
+
+    /// Always encrypted by Windows.
+    pub(super) fn by_windows(plain: &str) -> Result<Self, SecretError> {
         let mut out = CRYPT_INTEGER_BLOB::default();
         unsafe {
             CryptProtectData(
@@ -66,6 +86,11 @@ impl Secret {
     }
 
     pub fn reveal(&self) -> Result<Zeroizing<String>, SecretError> {
+        if let Some(sealed) = self.0.strip_prefix(MASTER) {
+            let sealed = BASE64_STANDARD.decode(sealed).map_err(|_| SecretError::Reveal)?;
+            let plain = master::open(&sealed)?;
+            return Ok(Zeroizing::new(std::str::from_utf8(&plain).map_err(|_| SecretError::Reveal)?.to_owned()));
+        }
         let data = BASE64_STANDARD.decode(&self.0).map_err(|_| SecretError::Reveal)?;
         let mut out = CRYPT_INTEGER_BLOB::default();
         let plain = unsafe {

@@ -30,7 +30,7 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
-use crate::store::{KeyChoice, PqMode, Proxy, Secret, Server, Settings, Tunnel};
+use crate::store::{KeyChoice, PqMode, Proxy, Secret, Server, Settings, StoredKey, Tunnel};
 use known_hosts::{KnownHosts, Verdict};
 pub use kex::{Advice, advice, is_post_quantum, methods};
 pub use link::Link;
@@ -51,7 +51,7 @@ pub struct Options {
     pub port: u16,
     pub user: String,
     pub password: Option<Secret>,
-    pub key: Option<PathBuf>,
+    pub key: Option<LoginKey>,
     pub passphrase: Option<Secret>,
     pub proxy: Option<Proxy>,
     pub post_quantum: PqMode,
@@ -67,16 +67,28 @@ pub struct Options {
     pub panic: bool,
 }
 
+/// The private key to log in with.
+#[derive(Clone, Debug)]
+pub enum LoginKey {
+    File(PathBuf),
+    Stored(StoredKey),
+    /// It was deleted.
+    Gone,
+}
+
 impl Options {
-    pub fn new(server: &Server, settings: &Settings, known_hosts: &KnownHosts) -> Self {
+    pub fn new(server: &Server, settings: &Settings, keys: &[StoredKey], known_hosts: &KnownHosts) -> Self {
+        let stored = |id: &String| keys.iter().find(|k| k.id == *id).map_or(LoginKey::Gone, |k| LoginKey::Stored(k.clone()));
         let user = if server.fill_username { server.username.trim().into() } else { String::new() };
         let password = server.password.clone().filter(|_| server.fill_password);
         let (key, passphrase) = match &server.key {
             _ if !server.use_key => (None, None),
-            KeyChoice::Default => {
-                (settings.default_key.clone(), settings.default_key_passphrase.clone())
-            }
-            KeyChoice::Path(p) => (Some(p.clone()), server.key_passphrase.clone()),
+            KeyChoice::Default => match &settings.default_stored_key {
+                Some(id) => (Some(stored(id)), None),
+                None => (settings.default_key.clone().map(LoginKey::File), settings.default_key_passphrase.clone()),
+            },
+            KeyChoice::Path(p) => (Some(LoginKey::File(p.clone())), server.key_passphrase.clone()),
+            KeyChoice::Stored(id) => (Some(stored(id)), None),
             KeyChoice::None => (None, None),
         };
         Self {

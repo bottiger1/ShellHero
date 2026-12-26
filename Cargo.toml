@@ -16,6 +16,9 @@ anyhow = "1"
 base64 = "0.22"
 bytes = "1"
 hmac = "0.13"
+# Both are already used by russh. They protect saved secrets with the master password.
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 sha1 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

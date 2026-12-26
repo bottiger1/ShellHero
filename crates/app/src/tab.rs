@@ -318,7 +318,7 @@ impl TabView {
         if let Some(saved) = store.server(&self.server.id) {
             self.server = saved.clone();
         }
-        let options = Options::new(&self.server, &store.settings, &store.known_hosts);
+        let options = Options::new(&self.server, &store.settings, &store.keys, &store.known_hosts);
         self.send(ToTab::Connect(Box::new(options)));
         self.status = Status::Connecting;
         self.asking = None;

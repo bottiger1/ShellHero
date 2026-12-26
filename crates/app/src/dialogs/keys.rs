@@ -1,254 +1,55 @@
-//! Making keys, converting PuTTY keys and showing public keys.
+//! Making, adding and exporting the private keys kept in SshTabs.
 
-use std::{path::{Path, PathBuf}, rc::Rc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui_kit::{
-    App, Context, Entity, Render, Window,
+    App, Context, Entity, Focusable as _, Render, Window,
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+        Disableable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
-        checkbox::Checkbox,
         input::{Input, InputState},
-        scroll::ScrollableElement as _,
     },
-    div, prelude::*, px,
+    div, prelude::*,
 };
 use sshtabs_core::{
     keys::{self, KeyError, KeyKind, KeyPair},
     ssh::known_hosts::ssh_dir,
+    store::StoredKey,
 };
 use zeroize::Zeroizing;
 
-use crate::shared::Shared;
-use super::{buttons, choices, column, hint, line, problem, row, secret, text, value};
+use super::{buttons, cancel, choices, column, hint, line, problem, row, secret, text, value};
+use crate::shared::{self, Shared};
 
-type OnKey = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
+/// Gets the id of the new key.
+type Done = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
-struct Shown {
-    public: String,
-    fingerprint: String,
-    /// Where the key is.
-    path: PathBuf,
-    /// Which key it is, such as "Saved as".
-    about: &'static str,
-}
-
-pub struct KeysForm {
-    page: usize,
-    rsa: bool,
-    name: Entity<InputState>,
-    comment: Entity<InputState>,
-    pass: Entity<InputState>,
-    again: Entity<InputState>,
-    source: Entity<InputState>,
-    old_pass: Entity<InputState>,
-    target: Entity<InputState>,
-    change_pass: bool,
-    busy: bool,
-    error: Option<String>,
-    shown: Option<Shown>,
-    /// It fills a tab instead of a window.
-    tab: bool,
-    /// Set when another form is waiting for the converted key.
-    done: Option<OnKey>,
-}
+const TAKEN: &str = "Another key has this name.";
 
 /// Whether a key saved here would be in the way of another one.
 fn taken(path: &Path) -> bool {
     path.exists() || path.with_added_extension("pub").exists()
 }
 
-/// A path in the .ssh folder that is not taken yet.
-fn free_name(stem: &str) -> PathBuf {
+/// The name itself, or with the first number that makes it free.
+fn free(stem: &str, taken: impl Fn(&str) -> bool) -> String {
     (1..)
-        .map(|n| ssh_dir().join(if n == 1 { stem.to_owned() } else { format!("{stem}-{n}") }))
-        .find(|p| !taken(p))
+        .map(|n| if n == 1 { stem.to_owned() } else { format!("{stem}-{n}") })
+        .find(|name| !taken(name))
         .expect("there is always a free number")
 }
 
-fn form(window: &mut Window, cx: &mut App) -> KeysForm {
-    KeysForm {
-        page: 0,
-        rsa: false,
-        name: text(&free_name("id_ed25519").display().to_string(), "", window, cx),
-        comment: text("", "Optional, such as your PC's name", window, cx),
-        pass: secret("Optional", window, cx),
-        again: secret("Repeat the passphrase", window, cx),
-        source: text("", "Path to a key file", window, cx),
-        old_pass: secret("Only if the key has one", window, cx),
-        target: text("", "Where to save the new key", window, cx),
-        change_pass: false,
-        busy: false,
-        error: None,
-        shown: None,
-        tab: false,
-        done: None,
-    }
+fn free_name(stem: &str, cx: &App) -> String {
+    let store = &Shared::get(cx).store;
+    free(if stem.is_empty() { "key" } else { stem }, |name| store.key_name_taken(name, ""))
 }
 
-/// The contents of the Keys tab.
-pub fn page(window: &mut Window, cx: &mut App) -> Entity<KeysForm> {
-    let form = KeysForm { tab: true, ..form(window, cx) };
-    cx.new(|_| form)
-}
-
-/// Lets the user choose a private key. A .ppk is converted first.
-pub fn choose(window: &mut Window, cx: &mut App, chosen: impl Fn(PathBuf, &mut Window, &mut App) + 'static) {
-    super::pick_file(window, cx, move |path, window, cx| {
-        if !keys::is_ppk(&path) {
-            return chosen(path, window, cx);
-        }
-        let mut form = form(window, cx);
-        form.page = 1;
-        form.done = Some(Rc::new(chosen));
-        form.set_source(&path, window, cx);
-        let form = cx.new(|_| form);
-        super::show("Convert this PuTTY key", 600., form, |_, _, _| {}, window, cx);
-    });
-}
-
-impl KeysForm {
-    fn set_source(&self, path: &Path, window: &mut Window, cx: &mut App) {
-        self.source.update(cx, |i, cx| i.set_value(path.display().to_string(), window, cx));
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let target = free_name(&stem).display().to_string();
-        self.target.update(cx, |i, cx| i.set_value(target, window, cx));
-    }
-
-    fn hidden(input: &Entity<InputState>, cx: &App) -> Option<Zeroizing<String>> {
-        let text = Zeroizing::new(input.read(cx).value().to_string());
-        (!text.is_empty()).then_some(text)
-    }
-
-    /// Reads the new passphrase, checking that both fields agree.
-    fn new_pass(&self, cx: &App) -> Result<Option<Zeroizing<String>>, String> {
-        let pass = Self::hidden(&self.pass, cx);
-        if pass != Self::hidden(&self.again, cx) {
-            return Err("The two passphrases are not the same.".into());
-        }
-        Ok(pass)
-    }
-
-    /// Runs slow key work away from the window, then saves and shows the result.
-    fn work(
-        &mut self,
-        save_to: PathBuf,
-        make: impl FnOnce() -> Result<KeyPair, KeyError> + Send + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.busy = true;
-        self.error = None;
-        let work = cx.background_executor().spawn(async move {
-            let pair = make()?;
-            pair.save_new(&save_to)?;
-            Ok::<_, KeyError>(Shown {
-                public: pair.public_line(),
-                fingerprint: pair.fingerprint(),
-                path: save_to,
-                about: "Saved as",
-            })
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = work.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                match result {
-                    Ok(shown) => {
-                        if let Some(done) = this.done.clone() {
-                            let path = shown.path.clone();
-                            window.close_dialog(cx);
-                            window.defer(cx, move |window, cx| done(path, window, cx));
-                        }
-                        for input in [&this.pass, &this.again, &this.old_pass] {
-                            input.update(cx, |i, cx| i.set_value("", window, cx));
-                        }
-                        // So that the next key does not start with a name that is taken.
-                        let stem = if this.rsa { "id_rsa" } else { "id_ed25519" };
-                        let next = free_name(stem).display().to_string();
-                        this.name.update(cx, |i, cx| i.set_value(next, window, cx));
-                        for input in [&this.source, &this.target] {
-                            input.update(cx, |i, cx| i.set_value("", window, cx));
-                        }
-                        this.shown = Some(shown);
-                    }
-                    Err(e) => this.error = Some(sentence(&e)),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pass = match self.new_pass(cx) {
-            Ok(pass) => pass,
-            Err(e) => return self.fail(e, cx),
-        };
-        let path = value(&self.name, cx);
-        if path.is_empty() {
-            return self.fail("Type where to save the key.", cx);
-        }
-        let kind = if self.rsa { KeyKind::Rsa4096 } else { KeyKind::Ed25519 };
-        let comment = value(&self.comment, cx);
-        self.work(path.into(), move || keys::generate(kind, &comment, pass.as_ref().map(|p| p.as_str())), window, cx);
-    }
-
-    fn convert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let old = Self::hidden(&self.old_pass, cx);
-        let new = if self.change_pass {
-            match self.new_pass(cx) {
-                Ok(pass) => pass,
-                Err(e) => return self.fail(e, cx),
-            }
-        } else {
-            old.clone()
-        };
-        let (from, to) = (value(&self.source, cx), value(&self.target, cx));
-        if from.is_empty() || to.is_empty() {
-            return self.fail("Choose the .ppk file and where to save the new key.", cx);
-        }
-        let from = PathBuf::from(from.trim_matches('"'));
-        self.work(
-            to.into(),
-            move || keys::convert_ppk(&from, old.as_ref().map(|p| p.as_str()), new.as_ref().map(|p| p.as_str())),
-            window,
-            cx,
-        );
-    }
-
-    /// Shows the public half of the default key, if there is one.
-    fn show_default(&mut self, cx: &mut Context<Self>) {
-        let settings = Shared::settings(cx);
-        let Some(path) = settings.default_key.clone() else { return };
-        // Without it, a key that needs it says so.
-        let passphrase = settings.default_key_passphrase.as_ref().and_then(|p| p.reveal().ok());
-        self.inspect(&path, passphrase.as_ref().map(|p| p.as_str()), "Default key:", cx);
-    }
-
-    fn inspect(&mut self, path: &Path, passphrase: Option<&str>, about: &'static str, cx: &mut Context<Self>) {
-        match keys::inspect(path, passphrase) {
-            Ok(pair) => {
-                self.error = None;
-                self.shown = Some(Shown {
-                    public: pair.public_line(),
-                    fingerprint: pair.fingerprint(),
-                    path: path.into(),
-                    about,
-                });
-            }
-            Err(e) => {
-                self.shown = None;
-                self.error = Some(sentence(&e));
-            }
-        }
-        cx.notify();
-    }
-
-    fn fail(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
-        self.error = Some(text.into());
-        cx.notify();
-    }
+fn hidden(input: &Entity<InputState>, cx: &App) -> Option<Zeroizing<String>> {
+    let text = Zeroizing::new(input.read(cx).value().to_string());
+    (!text.is_empty()).then_some(text)
 }
 
 /// Error texts start in lower case, so they can be part of a longer sentence.
@@ -259,137 +60,256 @@ pub fn sentence(e: &dyn std::fmt::Display) -> String {
     format!("{first}{}.", chars.as_str().trim_end_matches('.'))
 }
 
-impl Render for KeysForm {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+enum Source {
+    New { rsa: bool, comment: Entity<InputState> },
+    File { path: Entity<InputState>, passphrase: Entity<InputState> },
+}
+
+/// A key that is about to be stored.
+struct KeyForm {
+    name: Entity<InputState>,
+    source: Source,
+    /// Use it wherever its file is used now.
+    replace: bool,
+    busy: bool,
+    error: Option<String>,
+    done: Option<Done>,
+}
+
+pub fn generate(window: &mut Window, cx: &mut App) {
+    let source = Source::New { rsa: false, comment: text("", "Optional, such as your PC's name", window, cx) };
+    open("New key", "key", source, false, None, window, cx);
+}
+
+/// Stores a key file. With `replace` it is used wherever the file is used now.
+pub fn add(path: PathBuf, replace: bool, done: Option<Done>, window: &mut Window, cx: &mut App) {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let source = Source::File {
+        path: text(&path.display().to_string(), "Path to a key file", window, cx),
+        passphrase: secret("Only if the key has one", window, cx),
+    };
+    open("Add key", &stem, source, replace, done, window, cx);
+}
+
+fn open(title: &'static str, stem: &str, source: Source, replace: bool, done: Option<Done>, window: &mut Window, cx: &mut App) {
+    let name = text(&free_name(stem, cx), "Name", window, cx);
+    let first = match &source {
+        Source::New { .. } => name.clone(),
+        Source::File { passphrase, .. } => passphrase.clone(),
+    };
+    let form = cx.new(|_| KeyForm { name, source, replace, busy: false, error: None, done });
+    super::show(title, 600., form, KeyForm::save, window, cx);
+    window.defer(cx, move |window, cx| first.focus_handle(cx).focus(window, cx));
+}
+
+impl KeyForm {
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let name = value(&self.name, cx);
+        if name.is_empty() {
+            return self.fail("Type a name.".into(), cx);
+        }
+        if Shared::get(cx).store.key_name_taken(&name, "") {
+            return self.fail(TAKEN.into(), cx);
+        }
+        let mut file = None;
+        let make: Box<dyn FnOnce() -> Result<KeyPair, KeyError> + Send> = match &self.source {
+            Source::New { rsa, comment } => {
+                let kind = if *rsa { KeyKind::Rsa4096 } else { KeyKind::Ed25519 };
+                let comment = value(comment, cx);
+                Box::new(move || keys::generate(kind, &comment, None))
+            }
+            Source::File { path, passphrase } => {
+                let path = PathBuf::from(value(path, cx).trim_matches('"'));
+                let passphrase = hidden(passphrase, cx);
+                file = self.replace.then(|| path.clone());
+                Box::new(move || keys::read_any(&path, passphrase.as_ref().map(|p| p.as_str())))
+            }
+        };
+        self.busy = true;
+        self.error = None;
+        // Making an RSA key and undoing a passphrase are slow.
+        let work = cx.background_executor().spawn(async move {
+            let pair = make().map_err(|e| sentence(&e))?;
+            StoredKey::new(&name, &pair)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                let id = result.and_then(|key| {
+                    let id = key.id.clone();
+                    Shared::change(cx, |store| {
+                        store.keys.push(key);
+                        if let Some(file) = &file {
+                            store.use_stored_key(file, &id);
+                        }
+                    })?;
+                    Ok(id)
+                });
+                match id {
+                    Ok(id) => {
+                        window.close_dialog(cx);
+                        if let Some(done) = this.done.clone() {
+                            window.defer(cx, move |window, cx| done(id, window, cx));
+                        }
+                    }
+                    Err(e) => this.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn fail(&mut self, text: String, cx: &mut Context<Self>) {
+        self.error = Some(text);
+        cx.notify();
+    }
+}
+
+impl Render for KeyForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
         let small = |input: &Entity<InputState>| Input::new(input).small();
-        let passes = |form: gpui_kit::Div| {
-            form.child(row("New passphrase", small(&self.pass).mask_toggle()))
-                .child(row("Repeat it", small(&self.again).mask_toggle()))
-        };
-        let in_use = |input: &Entity<InputState>| {
-            let path = value(input, cx);
-            (!path.is_empty() && taken(Path::new(&path)))
-                .then(|| row("", problem("A key with this name already exists. It will not be replaced: choose another name.", cx)))
-        };
-        let (name_used, target_used) = (in_use(&self.name), in_use(&self.target));
-        let (name_taken, target_taken) = (name_used.is_some(), target_used.is_some());
-        let mut form = column();
-        if self.done.is_none() {
-            let this = this.clone();
-            form = form.child(choices("page", &["Generate", "Convert .ppk", "Show public key"], self.page, move |i, _, cx| {
-                this.update(cx, |this, cx| {
-                    (this.page, this.error, this.shown) = (i, None, None);
-                    if i == 2 {
-                        this.show_default(cx);
-                    }
-                    cx.notify();
-                });
-            }));
-        }
-        form = match self.page {
-            0 => {
-                let this = this.clone();
-                let form = form
-                    .child(row(
-                        "Type",
-                        choices("kind", &["Ed25519", "RSA 4096"], usize::from(self.rsa), move |i, window, cx| {
-                            this.update(cx, |this, cx| {
-                                this.rsa = i == 1;
-                                let stem = if this.rsa { "id_rsa" } else { "id_ed25519" };
-                                let path = free_name(stem).display().to_string();
-                                this.name.update(cx, |input, cx| input.set_value(path, window, cx));
-                                cx.notify();
-                            });
-                        }),
-                    ))
-                    .child(row("", hint("Ed25519 is best. Use RSA only for old servers that need it.", cx)))
-                    .child(row("Save as", small(&self.name)))
-                    .children(name_used)
-                    .child(row("Comment", small(&self.comment)));
-                passes(form).child(buttons().child(
-                    Button::new("generate").primary().label("Generate").loading(self.busy).disabled(self.busy || name_taken).on_click(
-                        cx.listener(|this, _, window, cx| this.generate(window, cx)),
-                    ),
-                ))
-            }
-            1 => {
-                let browse = Button::new("browse-ppk").small().outline().label("Browse...").on_click(cx.listener(
-                    |_, _, window, cx| {
-                        let this = cx.entity();
-                        super::pick_file(window, cx, move |path, window, cx| {
-                            this.update(cx, |this, cx| {
-                                this.set_source(&path, window, cx);
-                                cx.notify();
-                            });
+        let used = Shared::get(cx).store.key_name_taken(&value(&self.name, cx), "");
+        let form = column()
+            .child(row("Name", small(&self.name)))
+            .when(used && !self.busy, |form| form.child(row("", problem(TAKEN, cx))));
+        let (form, ok) = match &self.source {
+            Source::New { rsa, comment } => (
+                form.child(row(
+                    "Type",
+                    choices("kind", &["Ed25519", "RSA 4096"], usize::from(*rsa), move |i, _, cx| {
+                        this.update(cx, |this, cx| {
+                            if let Source::New { rsa, .. } = &mut this.source {
+                                *rsa = i == 1;
+                            }
+                            cx.notify();
                         });
-                    },
-                ));
-                let form = form
-                    .child(hint("Makes an OpenSSH copy. The .ppk file stays as it is, so PuTTY keeps working.", cx))
-                    .child(row("PuTTY key", line().child(div().flex_1().child(small(&self.source))).child(browse)))
-                    .child(row("Its passphrase", small(&self.old_pass).mask_toggle()))
-                    .child(row("Save as", small(&self.target)))
-                    .children(target_used)
-                    .child(row(
-                        "",
-                        Checkbox::new("change-pass")
-                            .label("Use a different passphrase for the new key")
-                            .checked(self.change_pass)
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.change_pass = *on;
-                                cx.notify();
-                            })),
-                    ));
-                let form = if self.change_pass { passes(form) } else { form };
-                form.child(buttons().child(
-                    Button::new("convert").primary().label("Convert").loading(self.busy).disabled(self.busy || target_taken).on_click(
-                        cx.listener(|this, _, window, cx| this.convert(window, cx)),
-                    ),
+                    }),
                 ))
-            }
-            _ => {
-                let none = Shared::settings(cx).default_key.is_none();
-                form.child(
-                    line()
-                        .child(Button::new("default-key").small().outline().label("Default key").disabled(none).on_click(
-                            cx.listener(|this, _, _, cx| this.show_default(cx)),
-                        ))
-                        .child(Button::new("pick-key").small().outline().label("Choose a private key...").on_click(
-                            cx.listener(|_, _, window, cx| {
-                                let this = cx.entity();
-                                super::pick_file(window, cx, move |path, _, cx| {
-                                    this.update(cx, |this, cx| this.inspect(&path, None, "Key:", cx));
-                                });
-                            }),
-                        )),
-                )
-                .when(none, |form| form.child(hint("No default key is set. You can choose one in Settings.", cx)))
-            }
+                .child(row("", hint("Ed25519 is best. Use RSA only for old servers that need it.", cx)))
+                .child(row("Comment", small(comment))),
+                "Create",
+            ),
+            Source::File { path, passphrase } => (
+                form.child(row("File", small(path)))
+                    .child(row("Its passphrase", small(passphrase).mask_toggle()))
+                    .child(row("", hint("The file stays as it is.", cx))),
+                "Add",
+            ),
         };
-        form = form.children(self.error.clone().map(|e| problem(e, cx)));
-        if let Some(shown) = &self.shown {
-            let copy = shown.public.clone();
-            form = form.child(
-                column()
-                    .gap_2()
-                    .p_3()
-                    .rounded_md()
-                    .bg(cx.theme().secondary)
-                    .text_sm()
-                    .child(div().child(format!("{} {}", shown.about, shown.path.display())))
-                    .child(div().child("Public key, to add to ~/.ssh/authorized_keys on the server:"))
-                    .child(div().font_family("Consolas").child(shown.public.clone()))
-                    .child(div().font_family("Consolas").child(shown.fingerprint.clone()))
-                    .child(div().child(Button::new("copy-key").small().primary().label("Copy public key").on_click(
-                        move |_, _, cx| crate::shared::copy(copy.clone(), cx),
-                    ))),
-            );
+        form.children(self.error.clone().map(|e| problem(e, cx))).child(
+            buttons().child(cancel()).child(
+                Button::new("save-key").primary().label(ok).loading(self.busy).disabled(self.busy || used).on_click(
+                    cx.listener(|this, _, window, cx| this.save(window, cx)),
+                ),
+            ),
+        )
+    }
+}
+
+struct ExportForm {
+    id: String,
+    path: Entity<InputState>,
+    pass: Entity<InputState>,
+    again: Entity<InputState>,
+    error: Option<String>,
+}
+
+pub fn export(key: &StoredKey, window: &mut Window, cx: &mut App) {
+    // Names may hold characters that files cannot.
+    let stem: String = key.name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '-' } else { c }).collect();
+    let path = ssh_dir().join(free(&stem, |name| taken(&ssh_dir().join(name))));
+    let form = ExportForm {
+        id: key.id.clone(),
+        path: text(&path.display().to_string(), "Where to save it", window, cx),
+        pass: secret("Optional", window, cx),
+        again: secret("Repeat the passphrase", window, cx),
+        error: None,
+    };
+    let form = cx.new(|_| form);
+    super::show(format!("Export {}", key.name), 600., form, ExportForm::save, window, cx);
+}
+
+impl ExportForm {
+    fn run(&self, cx: &App) -> Result<PathBuf, String> {
+        let pass = hidden(&self.pass, cx);
+        if pass != hidden(&self.again, cx) {
+            return Err("The two passphrases are not the same.".into());
         }
-        if self.tab {
-            // The outer element keeps its height, so that the form inside can scroll.
-            return div().size_full().child(column().p_4().child(form.max_w(px(640.))).overflow_y_scrollbar());
+        let path = PathBuf::from(value(&self.path, cx).trim_matches('"'));
+        if !path.is_absolute() {
+            return Err("Type the whole path of the new file.".into());
         }
-        super::sheet(form, div(), window)
+        let key = Shared::get(cx).store.key(&self.id).ok_or("This key was deleted.")?;
+        key.open()
+            .and_then(|pair| pair.with_passphrase(pass.as_ref().map(|p| p.as_str())))
+            .and_then(|pair| pair.save_new(&path))
+            .map_err(|e| sentence(&e))?;
+        Ok(path)
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.run(cx) {
+            Ok(path) => {
+                window.close_dialog(cx);
+                shared::notice(format!("Saved {}", path.display()), cx);
+            }
+            Err(e) => self.error = Some(e),
+        }
+        cx.notify();
+    }
+}
+
+impl Render for ExportForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let small = |input: &Entity<InputState>| Input::new(input).small();
+        let path = value(&self.path, cx);
+        let used = !path.is_empty() && taken(Path::new(&path));
+        column()
+            .child(row("Save as", small(&self.path)))
+            .when(used, |form| {
+                form.child(row("", problem("This file already exists. It will not be replaced: choose another name.", cx)))
+            })
+            .child(row("New passphrase", small(&self.pass).mask_toggle()))
+            .child(row("Repeat it", small(&self.again).mask_toggle()))
+            .children(self.error.clone().map(|e| problem(e, cx)))
+            .child(buttons().child(cancel()).child(
+                Button::new("export").primary().label("Export").disabled(used).on_click(
+                    cx.listener(|this, _, window, cx| this.save(window, cx)),
+                ),
+            ))
+    }
+}
+
+struct PublicKey {
+    line: String,
+    fingerprint: String,
+}
+
+/// Shows what goes into a server's authorized_keys.
+pub fn show_public(name: &str, line: String, fingerprint: String, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|_| PublicKey { line, fingerprint });
+    super::show(format!("Public key of {name}"), 640., view, |_, window, cx| window.close_dialog(cx), window, cx);
+}
+
+impl Render for PublicKey {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let copy = self.line.clone();
+        column()
+            .child(div().text_sm().child("Add this to ~/.ssh/authorized_keys on the server:"))
+            .child(div().font_family("Consolas").text_sm().child(self.line.clone()))
+            .child(hint(self.fingerprint.clone(), cx))
+            .child(line().justify_end().child(Button::new("copy-key").primary().label("Copy").on_click(
+                move |_, window, cx| {
+                    shared::copy(copy.clone(), cx);
+                    window.close_dialog(cx);
+                },
+            )))
     }
 }
