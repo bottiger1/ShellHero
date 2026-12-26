@@ -232,6 +232,9 @@ struct DataFile {
     themes: Vec<Theme>,
     /// Missing until they were taken over from OpenSSH.
     host_keys: Option<Vec<HostKey>>,
+    /// That failed, and is tried again at the next start.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    host_keys_pending: bool,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -374,7 +377,7 @@ impl Store {
             folders: data.folders,
             folders_arranged: data.folders_arranged,
             custom_themes: data.themes,
-            own_host_keys: data.host_keys.is_some(),
+            own_host_keys: data.host_keys.is_some() && !data.host_keys_pending,
             known_hosts: KnownHosts::new(data.host_keys.unwrap_or_default()),
             extra: data.extra,
             saved,
@@ -411,6 +414,7 @@ impl Store {
             servers: self.servers.clone(),
             themes: self.custom_themes.clone(),
             host_keys: Some(self.known_hosts.all()).filter(|all| self.own_host_keys || !all.is_empty()),
+            host_keys_pending: !self.own_host_keys && !self.known_hosts.all().is_empty(),
             extra: self.extra.clone(),
         };
         let text = serde_json::to_string_pretty(&data).expect("settings always convert to JSON");
@@ -729,6 +733,27 @@ mod tests {
         let mut s = Store::open(dir.path()).unwrap();
         s.take_over_host_keys(&from).unwrap();
         assert!(hosts(&s).is_empty());
+    }
+
+    #[test]
+    fn taking_over_host_keys_is_tried_again_after_a_failure() {
+        const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.servers = vec![Server { host: "a".into(), ..Default::default() }];
+        // A folder cannot be read as a file.
+        assert!(s.take_over_host_keys(&OpenSshFile(dir.path().into())).is_err());
+        s.known_hosts = KnownHosts::new(vec![HostKey { host: "new".into(), key: KEY.into(), ..Default::default() }]);
+        s.save().unwrap();
+
+        let from = OpenSshFile(dir.path().join("known_hosts"));
+        fs::write(&from.0, format!("a {KEY}\n")).unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.take_over_host_keys(&from).unwrap();
+        s.save().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        assert!(s.own_host_keys);
+        assert_eq!(s.known_hosts.all().len(), 2);
     }
 
     #[test]
