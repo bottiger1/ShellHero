@@ -3,8 +3,9 @@
 use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
 
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, NoAction, Render, SharedString,
-    Subscription, Task, Window, actions,
+    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, EntityId, FocusHandle, Focusable, Global, Hsla, KeyBinding,
+    KeyDownEvent, MouseButton, NoAction, Pixels, Point, Render, SharedString, Size, Subscription, Task, WeakEntity, Window,
+    WindowBounds, WindowOptions, actions,
     assets::IconName as Lucide,
     component::{
         ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
@@ -15,13 +16,13 @@ use gpui_kit::{
         tab::{Tab, TabBar},
         tree::{TreeEvent, TreeItem, TreeState, tree},
     },
-    div, prelude::*, px, relative,
+    div, point, prelude::*, px, relative, size,
 };
 use sshtabs_core::store::{Server, clean_folder, new_id};
 
 use crate::{
-    dialogs::{self, line}, overview,
-    shared::{Notice, Shared},
+    dialogs::{self, line}, look, overview, platform,
+    shared::{self, Notice, Shared},
     tab::{self, Status, TabEvent, TabView},
     tunnels,
 };
@@ -53,6 +54,7 @@ pub fn init(cx: &mut App) {
 }
 
 enum OpenTab {
+    /// Always there.
     Servers,
     /// The list of all tunnels.
     Tunnels,
@@ -71,6 +73,10 @@ impl OpenTab {
 pub struct Workspace {
     tabs: Vec<OpenTab>,
     active: usize,
+    /// Only counts while something is dragged.
+    dragging: Option<Dragging>,
+    /// This window was made for a tab, so it closes with its last one.
+    for_tab: bool,
     show_tunnels: bool,
     search: Entity<InputState>,
     tree: Entity<TreeState>,
@@ -79,6 +85,60 @@ pub struct Workspace {
     /// Shown in the status line until the task ends.
     notice: Option<(SharedString, Task<()>)>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A tab on its way to another place.
+#[derive(Clone, Copy)]
+struct Dragging {
+    from: usize,
+    /// Where it is shown among the tabs.
+    to: usize,
+    /// Away from the tabs, so it goes to a window of its own.
+    out: bool,
+}
+
+/// How far below or above the tabs still counts as being on them.
+const PULL: Pixels = px(28.);
+
+/// Every open window of the program.
+#[derive(Default)]
+struct Windows(Vec<(AnyWindowHandle, WeakEntity<Workspace>)>);
+
+impl Global for Windows {}
+
+/// The other windows. The one asking may be in the middle of something, so it is left out.
+fn others(this: EntityId, cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
+    let all = cx.try_global::<Windows>().map(|w| w.0.as_slice()).unwrap_or_default();
+    all.iter().filter(|w| w.1.entity_id() != this).filter_map(|(h, w)| Some((*h, w.upgrade()?))).collect()
+}
+
+pub const WINDOW: Size<Pixels> = size(px(1100.), px(700.));
+
+/// Opens a window with the servers in it, and lets `then` add to it.
+pub fn open_window(
+    bounds: Bounds<Pixels>,
+    display_id: Option<DisplayId>,
+    cx: &mut App,
+    then: impl FnOnce(&Entity<Workspace>, &mut Window, &mut App) + 'static,
+) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        window_min_size: Some(size(px(540.), px(320.))),
+        // The app has its own limits. GPUI's would keep the terminal at 30 frames per second.
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
+        thermal_frame_interval: None,
+        ..Default::default()
+    };
+    gpui_kit::open_window(options, cx, |window, cx| {
+        window.set_window_title("SshTabs");
+        look::follow(window, cx);
+        let workspace = cx.new(|cx| Workspace::new(window, cx));
+        then(&workspace, window, cx);
+        workspace
+    })
+    .detach();
 }
 
 impl Focusable for Workspace {
@@ -197,6 +257,10 @@ impl Workspace {
                 }
             }),
         ];
+        let here = (window.window_handle(), cx.weak_entity());
+        let windows = &mut cx.default_global::<Windows>().0;
+        windows.retain(|w| w.1.upgrade().is_some());
+        windows.push(here);
         let (this, asking) = (cx.weak_entity(), Rc::new(Cell::new(false)));
         window.on_window_should_close(cx, move |window, cx| {
             let open = this
@@ -217,7 +281,7 @@ impl Workspace {
                     let asking = asking.clone();
                     alert
                         .confirm()
-                        .title("Close SshTabs?")
+                        .title("Close this window?")
                         .description(text.clone())
                         .ok_text("Close")
                         .ok_variant(ButtonVariant::Danger)
@@ -233,6 +297,8 @@ impl Workspace {
         let mut this = Self {
             tabs: vec![OpenTab::Servers],
             active: 0,
+            dragging: None,
+            for_tab: false,
             show_tunnels: false,
             search,
             tree,
@@ -261,11 +327,10 @@ impl Workspace {
         self.tabs.iter().filter_map(OpenTab::view)
     }
 
-    /// Goes to the list of servers or tunnels, opening it first when needed.
-    fn show_page(&mut self, page: OpenTab, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = std::mem::discriminant(&page);
-        let index = self.tabs.iter().position(|t| std::mem::discriminant(t) == kind).unwrap_or_else(|| {
-            self.tabs.push(page);
+    /// Goes to the list of tunnels, opening it first when needed.
+    fn show_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.tabs.iter().position(|t| matches!(t, OpenTab::Tunnels)).unwrap_or_else(|| {
+            self.tabs.push(OpenTab::Tunnels);
             self.tabs.len() - 1
         });
         self.select(index, window, cx);
@@ -273,15 +338,41 @@ impl Workspace {
 
     pub fn show(&mut self, view: &Entity<TabView>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.tabs.iter().position(|t| t.view() == Some(view)) {
-            self.select(i, window, cx);
+            return self.select(i, window, cx);
+        }
+        for (handle, other) in others(cx.entity_id(), cx) {
+            if other.read(cx).terminals().any(|t| t == view) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    other.update(cx, |other, cx| other.show(view, window, cx));
+                });
+            }
         }
     }
 
     pub fn open(&mut self, server: Server, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| TabView::new(server, window, cx));
-        let events = cx.subscribe(&view, |_, _, _: &TabEvent, cx| cx.notify());
+        self.add(view, window, cx);
+    }
+
+    fn add(&mut self, view: Entity<TabView>, window: &mut Window, cx: &mut Context<Self>) {
+        let events = cx.subscribe(&view, |_, _, _: &TabEvent, cx| {
+            cx.notify();
+            Self::tell_others(cx);
+        });
         self.tabs.push(OpenTab::Terminal { view, _events: events });
         self.select(self.tabs.len() - 1, window, cx);
+        Self::tell_others(cx);
+    }
+
+    /// The list of tunnels in another window shows this one's tabs too.
+    fn tell_others(cx: &mut Context<Self>) {
+        let this = cx.entity_id();
+        cx.defer(move |cx| {
+            for (_, other) in others(this, cx) {
+                other.update(cx, |_, cx| cx.notify());
+            }
+        });
     }
 
     pub fn open_saved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -342,28 +433,103 @@ impl Workspace {
 
     /// Closes the tab at this place, asking first when it is connected.
     fn close_at(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        match self.tabs.get(i).map(|t| t.view().cloned()) {
-            Some(Some(view)) => self.close(&view, window, cx),
-            Some(None) => self.remove(i, window, cx),
-            None => {}
+        match self.tabs.get(i) {
+            Some(OpenTab::Terminal { view, .. }) => self.close(&view.clone(), window, cx),
+            Some(OpenTab::Tunnels) => self.remove(i, window, cx),
+            Some(OpenTab::Servers) | None => {}
         }
     }
 
     fn remove(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tabs.remove(i);
-        if self.tabs.is_empty() {
-            self.tabs.push(OpenTab::Servers);
-        }
         let active = if i < self.active { self.active - 1 } else { self.active };
         self.select(active, window, cx);
+        Self::tell_others(cx);
+        if self.for_tab && self.terminals().next().is_none() {
+            window.remove_window();
+        }
     }
 
-    fn move_tab(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if from < self.tabs.len() && to < self.tabs.len() {
-            let tab = self.tabs.remove(from);
-            self.tabs.insert(to, tab);
-            self.select(to, window, cx);
+    /// While a tab is dragged over another one, the others make room for it.
+    fn drag_tab_over(&mut self, shown_at: usize, right_half: bool, cx: &mut Context<Self>) {
+        if let Some(d) = &mut self.dragging
+            && let Some(to) = drag_target(d.to, shown_at, right_half)
+        {
+            d.to = to;
+            cx.notify();
         }
+    }
+
+    /// Whether a dragged tab is away from the others. Only a server's tab can leave.
+    fn drag_tab_out(&mut self, out: bool, cx: &mut Context<Self>) {
+        if let Some(d) = &mut self.dragging
+            && d.out != out
+            && self.tabs.get(d.from).is_some_and(|t| t.view().is_some())
+        {
+            d.out = out;
+            if out {
+                d.to = d.from;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Leaves the dragged tab where it is shown, or moves it to the window under the mouse.
+    fn drop_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dragging { from, to, out }) = self.dragging.take() else { return };
+        if from.max(to) >= self.tabs.len() {
+            return;
+        }
+        if out {
+            let at = window.bounds().origin + window.mouse_position();
+            return self.move_out(from, Some(at), window, cx);
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.select(to, window, cx);
+    }
+
+    /// Moves a tab to the program's window at this place on the screen, or to a new one.
+    fn move_out(&mut self, i: usize, at: Option<Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.tabs.get(i).and_then(OpenTab::view).cloned() else { return };
+        let (this, here, bounds) = (cx.entity(), window.window_handle(), window.bounds());
+        let size = if window.is_maximized() { WINDOW } else { bounds.size };
+        let leave = {
+            let view = view.clone();
+            move |cx: &mut App| {
+                let _ = here.update(cx, |_, window, cx| this.update(cx, |this, cx| this.close_now(&view, window, cx)));
+            }
+        };
+        // Both windows change, and this one is in use until now.
+        let this = cx.entity_id();
+        cx.defer(move |cx| {
+            if let Some((handle, other)) = at.and_then(|at| window_at(at, this, here, cx)) {
+                leave(cx);
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    other.update(cx, |other, cx| other.take_in(view, window, cx));
+                });
+                return;
+            }
+            // With the new tab about under the mouse.
+            let origin = at.map_or(bounds.origin + point(px(40.), px(40.)), |at| at - point(px(150.), px(60.)));
+            let display = cx.displays().into_iter().find(|d| d.bounds().contains(&at.unwrap_or(bounds.center())));
+            // The title bar is above it, and has to stay on the screen.
+            let origin = display.as_ref().map_or(origin, |d| origin.max(&(d.bounds().origin + point(px(0.), px(20.)))));
+            open_window(Bounds::new(origin, size), display.map(|d| d.id()), cx, move |new, window, cx| {
+                leave(cx);
+                new.update(cx, |new, cx| {
+                    new.for_tab = true;
+                    new.take_in(view, window, cx);
+                });
+            });
+        });
+    }
+
+    /// Adds a tab that was in another window.
+    fn take_in(&mut self, view: Entity<TabView>, window: &mut Window, cx: &mut Context<Self>) {
+        view.update(cx, |view, cx| view.move_to(window, cx));
+        self.add(view, window, cx);
     }
 
     fn zoom(&mut self, by: f32, cx: &mut Context<Self>) {
@@ -376,20 +542,22 @@ impl Workspace {
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let this = cx.entity();
+        let dragging = self.dragging.filter(|d| cx.has_active_drag() && d.from.max(d.to) < self.tabs.len());
+        // The tabs in the order they are shown.
+        let mut order: Vec<usize> = (0..self.tabs.len()).collect();
+        if let Some(Dragging { from, to, .. }) = dragging {
+            order.remove(from);
+            order.insert(to, from);
+        }
         let bar = TabBar::new("tabs")
-            .selected_index(self.active)
+            .selected_index(order.iter().position(|i| *i == self.active).unwrap_or_default())
             .max_width(px(220.))
             .menu(true)
             .on_click(cx.listener(|this, i: &usize, window, cx| this.select(*i, window, cx)))
-            .on_reorder({
-                let this = this.clone();
-                move |from, to, window, cx| this.update(cx, |this, cx| this.move_tab(from, to, window, cx))
-            })
             .context_menu(move |i, menu, _, cx| tab_menu(&this, i, menu, cx));
-        bar.children(self.tabs.iter().enumerate().map(|(i, t)| {
+        bar.children(order.into_iter().enumerate().map(|(shown_at, i)| {
             let theme = cx.theme();
-            let page = |icon| div().child(Icon::new(icon).xsmall());
-            let (title, sign) = match t {
+            let (title, sign) = match &self.tabs[i] {
                 OpenTab::Terminal { view, .. } => {
                     let view = view.read(cx);
                     let color = match &view.status {
@@ -397,27 +565,49 @@ impl Workspace {
                         Status::Connected { .. } => theme.success,
                         Status::Closed(_) => theme.muted_foreground,
                     };
-                    (view.title(), div().size_2().rounded_full().bg(color))
+                    (view.title(), Sign::Dot(color))
                 }
-                OpenTab::Servers => ("Servers".into(), page(Lucide::Server)),
-                OpenTab::Tunnels => ("Tunnels".into(), page(Lucide::Cable)),
+                OpenTab::Servers => ("Servers".into(), Sign::Icon(Lucide::Server)),
+                OpenTab::Tunnels => ("Tunnels".into(), Sign::Icon(Lucide::Cable)),
             };
-            let (this, that) = (cx.entity(), cx.entity());
-            Tab::new()
-                .label(title)
-                .prefix(sign.ml_2())
-                .suffix(
-                    div().mr_1().child(
-                        Button::new(("close-tab", i)).ghost().xsmall().icon(IconName::Close).tooltip("Close").on_click(
-                            move |_, window, cx| {
-                                cx.stop_propagation();
-                                this.update(cx, |this, cx| this.close_at(i, window, cx));
-                            },
-                        ),
-                    ),
+            let (this, that, start, over) = (cx.entity(), cx.entity(), cx.entity(), cx.entity());
+            let close = (!matches!(self.tabs[i], OpenTab::Servers)).then(|| {
+                Button::new(("close-tab", i)).ghost().xsmall().icon(IconName::Close).tooltip("Close").on_click(
+                    move |_, window, cx| {
+                        cx.stop_propagation();
+                        this.update(cx, |this, cx| this.close_at(i, window, cx));
+                    },
                 )
+            });
+            Tab::new()
+                .label(title.clone())
+                .prefix(sign.draw().ml_2())
+                .suffix(div().mr_1().children(close))
+                // The place it would go to.
+                .when(dragging.is_some_and(|d| d.from == i), |tab| tab.opacity(0.35))
                 .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
                     that.update(cx, |this, cx| this.close_at(i, window, cx));
+                })
+                .on_drag(DraggedTab { title, sign, workspace: cx.weak_entity() }, move |dragged, _, _, cx| {
+                    start.update(cx, |this, cx| {
+                        this.dragging = Some(Dragging { from: i, to: i, out: false });
+                        cx.notify();
+                    });
+                    let dragged = dragged.clone();
+                    cx.new(|_| dragged)
+                })
+                .on_drag_move::<DraggedTab>(move |e, window, cx| {
+                    let (at, tab) = (e.event.position, e.bounds);
+                    // Every tab hears this, and all are at the same height.
+                    if shown_at == 0 {
+                        let near = at.y > tab.top() - PULL && at.y < tab.bottom() + PULL;
+                        let inside = at.x >= px(0.) && at.x < window.viewport_size().width;
+                        over.update(cx, |this, cx| this.drag_tab_out(!(near && inside), cx));
+                    }
+                    if e.bounds.contains(&e.event.position) {
+                        let right_half = e.event.position.x > e.bounds.center().x;
+                        over.update(cx, |this, cx| this.drag_tab_over(shown_at, right_half, cx));
+                    }
                 })
         }))
     }
@@ -435,14 +625,11 @@ impl Workspace {
             .border_color(cx.theme().border)
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
-            .child(button("servers", Lucide::Server, "Servers").on_click(
-                cx.listener(|this, _, window, cx| this.show_page(OpenTab::Servers, window, cx)),
-            ))
             .child(button("add", Lucide::Plus, "New server").on_click(|_, window, cx| {
                 dialogs::server::edit(Shared::settings(cx).new_server(), true, window, cx);
             }))
             .child(button("overview", Lucide::Cable, "Tunnels").on_click(
-                cx.listener(|this, _, window, cx| this.show_page(OpenTab::Tunnels, window, cx)),
+                cx.listener(|this, _, window, cx| this.show_overview(window, cx)),
             ))
             .child(button("keys", Lucide::KeyRound, "Keys").on_click(|_, window, cx| {
                 dialogs::keys::open(window, cx);
@@ -636,6 +823,83 @@ impl Workspace {
     }
 }
 
+/// What is in front of a tab's name.
+#[derive(Clone, Copy)]
+enum Sign {
+    Dot(Hsla),
+    Icon(Lucide),
+}
+
+impl Sign {
+    fn draw(self) -> gpui_kit::Div {
+        match self {
+            Sign::Dot(color) => div().size_2().flex_none().rounded_full().bg(color),
+            Sign::Icon(icon) => div().flex_none().child(Icon::new(icon).xsmall()),
+        }
+    }
+}
+
+/// A tab being dragged, and what it looks like under the mouse.
+#[derive(Clone)]
+struct DraggedTab {
+    title: SharedString,
+    sign: Sign,
+    workspace: WeakEntity<Workspace>,
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let out = self.workspace.read_with(cx, |w, _| w.dragging.is_some_and(|d| d.out)).unwrap_or(false);
+        line()
+            .h(px(32.))
+            .max_w(px(320.))
+            .px_3()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().ring)
+            .bg(cx.theme().tab_active)
+            .text_color(cx.theme().tab_active_foreground)
+            .text_sm()
+            .shadow_lg()
+            .child(self.sign.draw())
+            .child(div().min_w_0().truncate().child(self.title.clone()))
+            .when(out, |ghost| {
+                ghost.child(div().flex_none().text_color(cx.theme().muted_foreground).child("New window"))
+            })
+    }
+}
+
+/// The other window of the program that is on top at this place on the screen.
+fn window_at(
+    at: Point<Pixels>,
+    this: EntityId,
+    here: AnyWindowHandle,
+    cx: &mut App,
+) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
+    let others = others(this, cx);
+    let order = cx.window_stack().unwrap_or_else(|| cx.windows());
+    for handle in order {
+        let hit = handle.update(cx, |_, window, _| {
+            let mut bounds = window.bounds();
+            // The title bar is not in it.
+            bounds.origin.y -= px(32.);
+            bounds.size.height += px(32.);
+            !platform::is_minimized(window) && bounds.contains(&at)
+        });
+        if hit.unwrap_or(false) {
+            // On this window itself, the tab was pulled out to get a new one.
+            return others.into_iter().find(|o| handle != here && o.0 == handle);
+        }
+    }
+    None
+}
+
+/// Where a dragged tab, now shown at `to`, goes when the mouse is over the tab shown at `over`.
+/// Only past the middle of that tab, or the two would keep swapping.
+fn drag_target(to: usize, over: usize, right_half: bool) -> Option<usize> {
+    ((over > to && right_half) || (over < to && !right_half)).then_some(over)
+}
+
 /// Where a dragged folder can go.
 #[derive(Clone)]
 enum Place {
@@ -689,18 +953,23 @@ fn drop_zone(this: &Entity<Workspace>, place: Place, top: f32, height: f32) -> g
 }
 
 fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> PopupMenu {
-    let Some(view) = this.read(cx).tabs.get(i).map(|t| t.view().cloned()) else { return menu };
-    let Some(view) = view else {
-        let this = this.clone();
-        return menu.item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
-            this.update(cx, |this, cx| this.close_at(i, window, cx));
-        }));
+    let view = match this.read(cx).tabs.get(i) {
+        Some(OpenTab::Terminal { view, .. }) => view.clone(),
+        Some(OpenTab::Tunnels) => {
+            let this = this.clone();
+            return menu.item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
+                this.update(cx, |this, cx| this.close_at(i, window, cx));
+            }));
+        }
+        Some(OpenTab::Servers) | None => return menu,
     };
     let tab = view.read(cx);
     let saved = Shared::get(cx).store.server(&tab.server.id).is_some();
     let (open, server) = (tab.is_open(), tab.server.clone());
-    let (rename, again, close, copy) = (view.clone(), view.clone(), view, this.clone());
+    let only = this.read(cx).for_tab && this.read(cx).terminals().count() == 1;
+    let (rename, again, close, copy, out) = (view.clone(), view.clone(), view, this.clone(), this.clone());
     let this = this.clone();
+    let address = overview::host_port(&server);
     menu.item(PopupMenuItem::new("Reconnect").disabled(open).on_click(move |_, _, cx| {
         again.update(cx, |view, cx| view.connect(cx));
     }))
@@ -724,6 +993,10 @@ fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> Po
                 dialogs::server::edit(now, !saved, window, cx);
             }),
     )
+    .item(PopupMenuItem::new("Copy address").on_click(move |_, _, cx| shared::copy(address.clone(), cx)))
+    .item(PopupMenuItem::new("Move to new window").disabled(only).on_click(move |_, window, cx| {
+        out.update(cx, |this, cx| this.move_out(i, None, window, cx));
+    }))
     .separator()
     .item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
         this.update(cx, |this, cx| this.close(&close, window, cx));
@@ -867,7 +1140,10 @@ impl Render for Workspace {
         let content = div().flex_1().min_h_0().map(|area| match self.tabs.get(self.active) {
             Some(OpenTab::Terminal { view, .. }) => area.child(view.clone()),
             Some(OpenTab::Tunnels) => {
-                let tabs = self.terminals().cloned().collect();
+                let mut tabs: Vec<_> = self.terminals().cloned().collect();
+                for (_, other) in others(cx.entity_id(), cx) {
+                    tabs.extend(other.read(cx).terminals().cloned());
+                }
                 area.child(overview::page(&cx.entity(), tabs, cx))
             }
             _ => area.child(self.render_servers(cx)),
@@ -885,6 +1161,13 @@ impl Render for Workspace {
         div()
             .size_full()
             .key_context("Workspace")
+            // Anywhere in the window, because the tabs already show where it goes.
+            .on_drop(cx.listener(|this, _: &DraggedTab, window, cx| this.drop_tab(window, cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                if cx.has_active_drag() {
+                    this.drop_tab(window, cx);
+                }
+            }))
             .track_focus(&self.focus)
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -914,6 +1197,17 @@ mod tests {
             .map(|i| if i.is_folder() { format!("{}[{}]", i.label, show(&i.children)) } else { i.label.to_string() })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    #[test]
+    fn dragged_tabs_move_past_the_middle_of_others() {
+        assert_eq!(drag_target(0, 1, false), None);
+        assert_eq!(drag_target(0, 1, true), Some(1));
+        assert_eq!(drag_target(0, 3, true), Some(3));
+        // Now shown after it, so the same place does not move it back.
+        assert_eq!(drag_target(1, 0, true), None);
+        assert_eq!(drag_target(1, 0, false), Some(0));
+        assert_eq!(drag_target(1, 1, true), None);
     }
 
     #[test]

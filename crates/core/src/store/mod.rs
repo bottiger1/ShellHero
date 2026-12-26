@@ -165,6 +165,8 @@ pub struct Settings {
     pub scrollback: usize,
     /// Zero turns keepalives off.
     pub keepalive_seconds: u32,
+    /// Collect small packets instead of sending each at once.
+    pub nagle: bool,
     pub drawing: Drawing,
     pub frame_limits: Limits,
     pub import_offered: bool,
@@ -185,6 +187,7 @@ impl Default for Settings {
             font_size: 11.,
             scrollback: 10_000,
             keepalive_seconds: 30,
+            nagle: false,
             drawing: Drawing::Automatic,
             frame_limits: Limits::default(),
             import_offered: false,

@@ -307,6 +307,10 @@ impl Render for SettingsForm {
                 .child(row(
                     "Keepalive",
                     line().child(short(&self.keepalive)).child(div().text_sm().child("seconds, 0 for off")),
+                ))
+                .child(row(
+                    "Nagle's algorithm",
+                    choices("nagle", &["Off", "On"], self.settings.nagle as usize, pick(|s, i| s.nagle = i == 1)),
                 )),
             TERMINAL => column()
                 .child(row("Font", {

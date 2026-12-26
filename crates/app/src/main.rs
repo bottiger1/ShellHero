@@ -5,8 +5,8 @@ use std::{
     hash::{DefaultHasher, Hash as _, Hasher as _},
 };
 
-use gpui_kit::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
-use sshtabs::{dialogs, errors, look, platform::{ask, tell}, shared::Shared, workspace::{self, Workspace}};
+use gpui_kit::{App, Bounds};
+use sshtabs::{dialogs, errors, platform::{ask, tell}, shared::Shared, workspace};
 use sshtabs_core::store::{Drawing, Store, StoreError};
 
 /// Opens the saved data, offering the previous copy when a file is damaged.
@@ -78,20 +78,7 @@ fn main() {
         gpui_kit::init(cx);
         workspace::init(cx);
         cx.set_global(Shared { store, runtime: handle, zoom: 0. });
-        let bounds = Bounds::centered(None, size(px(1100.), px(700.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(540.), px(320.))),
-            // The app has its own limits. GPUI's would keep the terminal at 30 frames per second.
-            inactive_frame_interval: None,
-            low_power_frame_interval: None,
-            thermal_frame_interval: None,
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, |window, cx| {
-            window.set_window_title("SshTabs");
-            look::follow(window, cx);
-            let workspace = cx.new(|cx| Workspace::new(window, cx));
+        workspace::open_window(Bounds::centered(None, workspace::WINDOW, cx), None, cx, |_, window, cx| {
             if !Shared::settings(cx).import_offered {
                 window.defer(cx, |window, cx| {
                     let offer = Shared::get(cx).store.servers.is_empty() && dialogs::import::available();
@@ -102,9 +89,7 @@ fn main() {
                     }
                 });
             }
-            workspace
-        })
-        .detach();
+        });
         cx.activate(true);
     });
 }

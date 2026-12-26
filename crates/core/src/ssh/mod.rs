@@ -55,6 +55,7 @@ pub struct Options {
     /// Names of methods never to use.
     pub rejected: Vec<String>,
     pub keepalive: Option<Duration>,
+    pub nagle: bool,
     pub tunnels: Vec<Tunnel>,
     pub known_hosts: KnownHosts,
     pub cols: u16,
@@ -87,6 +88,7 @@ impl Options {
             rejected: settings.rejected_methods.clone(),
             keepalive: (settings.keepalive_seconds > 0)
                 .then(|| Duration::from_secs(settings.keepalive_seconds.into())),
+            nagle: settings.nagle,
             tunnels: server.tunnels.clone(),
             known_hosts: KnownHosts::default_path(),
             cols: 80,
@@ -567,7 +569,7 @@ async fn session(
     }
 
     let socket = open_socket(&options).await?;
-    let _ = socket.set_nodelay(true);
+    let _ = socket.set_nodelay(!options.nagle);
     // The connection goes through a small pipe so that losing it is noticed even while
     // russh is waiting for an answer about the server's key.
     let (pipe, inner) = tokio::io::duplex(256 * 1024);

@@ -75,10 +75,14 @@ fn totals<T>(groups: &[Group<T>]) -> String {
     format!("{on} active, {failed}{off} not active")
 }
 
+pub fn host_port(s: &Server) -> String {
+    if s.host.contains(':') { format!("[{}]:{}", s.host, s.port) } else { format!("{}:{}", s.host, s.port) }
+}
+
 pub fn address(s: &Server) -> String {
-    let host = if s.host.contains(':') { format!("[{}]", s.host) } else { s.host.clone() };
     let user = if s.username.is_empty() { String::new() } else { format!("{}@", s.username) };
-    if s.port == 22 { format!("{user}{host}") } else { format!("{user}{host}:{}", s.port) }
+    let place = host_port(s);
+    format!("{user}{}", place.strip_suffix(":22").unwrap_or(&place))
 }
 
 pub fn page(workspace: &Entity<Workspace>, tabs: Vec<Entity<TabView>>, cx: &App) -> impl IntoElement + use<> {
@@ -214,6 +218,16 @@ mod tests {
             .map(|(p, s)| TunnelStatus { id: 1, tunnel: tunnel(*p), state: s.clone(), last_error: None })
             .collect();
         Open { tab: n, title: format!("tab {n}"), server, connected: !live.is_empty(), tunnels }
+    }
+
+    #[test]
+    fn addresses() {
+        let at = |host: &str, port| Server { host: host.into(), port, username: "me".into(), ..Default::default() };
+        assert_eq!(host_port(&at("10.0.0.1", 22)), "10.0.0.1:22");
+        assert_eq!(host_port(&at("::1", 2222)), "[::1]:2222");
+        assert_eq!(address(&at("10.0.0.1", 22)), "me@10.0.0.1");
+        assert_eq!(address(&at("::1", 22)), "me@[::1]");
+        assert_eq!(address(&at("10.0.0.1", 2222)), "me@10.0.0.1:2222");
     }
 
     #[test]

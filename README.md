@@ -3,6 +3,7 @@
 A simple tabbed SSH client for Windows, made to replace putty-nd. The terminal is Ghostty's.
 
 - Saved servers in folders you can drag into any order, with automatic login by password or OpenSSH key
+- Tabs that can be dragged into any order or into their own window
 - Local, remote and SOCKS tunnels, started and stopped per tab, with one page that lists them all
 - Post-quantum encryption when the server has it: prefer, require or off, per server
 - Encryption methods can be rejected by name

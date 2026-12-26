@@ -3,7 +3,7 @@
 use std::{ops::Range, time::Instant};
 
 use gpui_kit::{
-    App, Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
+    AnyWindowHandle, App, Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, Render, ScrollDelta, ScrollEvent, SharedString, Subscription, Task, UTF16Selection, Window,
     component::{
@@ -54,6 +54,8 @@ enum Asking {
         title: String,
         from_server: Option<String>,
         prompts: Vec<(String, Entity<InputState>)>,
+        /// Which of them do not show what is typed.
+        hidden: Vec<bool>,
         reply: oneshot::Sender<Vec<Zeroizing<String>>>,
         _enter: Vec<Subscription>,
     },
@@ -89,6 +91,8 @@ pub struct TabView {
     held: Option<term::Button>,
     dragging_bar: bool,
     focus: FocusHandle,
+    /// The window it is in. A tab can move to another one.
+    window: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
     _receive: Task<()>,
 }
@@ -125,11 +129,12 @@ impl TabView {
         let limits = Shared::settings(cx).frame_limits;
         let (to, status, receive) = match started {
             Ok((to, mut from)) => {
-                let receive = cx.spawn_in(window, async move |this, cx| {
+                let receive = cx.spawn(async move |this, cx| {
                     while let Some(message) = from.recv().await {
-                        if this.update_in(cx, |this, window, cx| this.receive(message, window, cx)).is_err() {
-                            return;
-                        }
+                        let Ok(window) = this.read_with(cx, |this, _| this.window) else { return };
+                        let _ = window.update(cx, |_, window, cx| {
+                            this.update(cx, |this, cx| this.receive(message, window, cx))
+                        });
                     }
                     let _ = this.update(cx, |this, cx| {
                         this.closed(End {
@@ -147,23 +152,7 @@ impl TabView {
             }
         };
         let focus = cx.focus_handle();
-        let subscriptions = vec![
-            cx.on_focus(&focus, window, |this, _, cx| this.focused(true, cx)),
-            cx.on_blur(&focus, window, |this, _, cx| this.focused(false, cx)),
-            // Coming back to the window must not wait for the background limit.
-            cx.observe_window_activation(window, |this, window, cx| {
-                this.waiting = None;
-                this.ask_for_frame(window, cx);
-                cx.notify();
-            }),
-            cx.observe_window_bounds(window, |this, window, cx| this.ask_for_frame(window, cx)),
-            cx.observe_global_in::<Shared>(window, |this, _, cx| {
-                this.pacer.limits = Shared::settings(cx).frame_limits;
-                this.painter = None;
-                this.send(ToTab::Theme(theme_for(cx, &this.server)));
-                cx.notify();
-            }),
-        ];
+        let subscriptions = Self::follow(&focus, window, cx);
         let mut this = Self {
             server,
             name: None,
@@ -184,6 +173,7 @@ impl TabView {
             held: None,
             dragging_bar: false,
             focus,
+            window: window.window_handle(),
             _subscriptions: subscriptions,
             _receive: receive,
         };
@@ -191,6 +181,80 @@ impl TabView {
             this.connect(cx);
         }
         this
+    }
+
+    /// What the tab has to know about the window it is in.
+    fn follow(focus: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) -> Vec<Subscription> {
+        vec![
+            cx.on_focus(focus, window, |this, _, cx| this.focused(true, cx)),
+            cx.on_blur(focus, window, |this, _, cx| this.focused(false, cx)),
+            // Coming back to the window must not wait for the background limit.
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.waiting = None;
+                this.ask_for_frame(window, cx);
+                cx.notify();
+            }),
+            cx.observe_window_bounds(window, |this, window, cx| this.ask_for_frame(window, cx)),
+            cx.observe_global_in::<Shared>(window, |this, _, cx| {
+                this.pacer.limits = Shared::settings(cx).frame_limits;
+                this.painter = None;
+                this.send(ToTab::Theme(theme_for(cx, &this.server)));
+                cx.notify();
+            }),
+        ]
+    }
+
+    /// Goes on in another window, without the connection noticing.
+    pub fn move_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window = window.window_handle();
+        self._subscriptions = Self::follow(&self.focus, window, cx);
+        self.painter = None;
+        self.waiting = None;
+        self.held = None;
+        self.dragging_bar = false;
+        self.composing = None;
+        // Text fields belong to the window they were made in.
+        if self.find.take().is_some() {
+            self.send(ToTab::FindEnd);
+        }
+        if let Some(Asking::Prompts { prompts, hidden, _enter, .. }) = &mut self.asking {
+            let fields = prompts
+                .drain(..)
+                .zip(hidden.iter())
+                .map(|((name, field), hidden)| (name, *hidden, field.read(cx).value()))
+                .collect();
+            (*prompts, *_enter) = Self::fields(fields, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The fields of a question, each with its name, whether it is hidden, and its text.
+    fn fields(
+        fields: Vec<(String, bool, SharedString)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Vec<(String, Entity<InputState>)>, Vec<Subscription>) {
+        let last = fields.len().saturating_sub(1);
+        let fields: Vec<_> = fields
+            .into_iter()
+            .map(|(name, hidden, text)| {
+                (name, cx.new(|cx| InputState::new(window, cx).masked(hidden).default_value(text)))
+            })
+            .collect();
+        let enter = (0..fields.len())
+            .map(|i| {
+                let next = fields.get(i + 1).map(|p| p.1.clone());
+                cx.subscribe_in(&fields[i].1, window, move |this, _, e: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = e {
+                        match &next {
+                            Some(next) if i < last => next.update(cx, |s, cx| s.focus(window, cx)),
+                            _ => this.answer(true, window, cx),
+                        }
+                    }
+                })
+            })
+            .collect();
+        (fields, enter)
     }
 
     pub fn title(&self) -> SharedString {
@@ -322,28 +386,13 @@ impl TabView {
                 Asking::HostKey { host, kind, fingerprint, reply }
             }
             Question::Prompts { title, from_server, prompts, reply } => {
-                let last = prompts.len().saturating_sub(1);
-                let prompts: Vec<_> = prompts
-                    .into_iter()
-                    .map(|p| (p.text, cx.new(|cx| InputState::new(window, cx).masked(!p.echo))))
-                    .collect();
-                let enter = (0..prompts.len())
-                    .map(|i| {
-                        let next = prompts.get(i + 1).map(|p| p.1.clone());
-                        cx.subscribe_in(&prompts[i].1, window, move |this, _, e: &InputEvent, window, cx| {
-                            if let InputEvent::PressEnter { .. } = e {
-                                match &next {
-                                    Some(next) if i < last => next.update(cx, |s, cx| s.focus(window, cx)),
-                                    _ => this.answer(true, window, cx),
-                                }
-                            }
-                        })
-                    })
-                    .collect();
+                let hidden = prompts.iter().map(|p| !p.echo).collect();
+                let fields = prompts.into_iter().map(|p| (p.text, !p.echo, SharedString::default())).collect();
+                let (prompts, enter) = Self::fields(fields, window, cx);
                 if was_focused && let Some((_, first)) = prompts.first() {
                     first.update(cx, |s, cx| s.focus(window, cx));
                 }
-                Asking::Prompts { title, from_server, prompts, reply, _enter: enter }
+                Asking::Prompts { title, from_server, prompts, hidden, reply, _enter: enter }
             }
         });
         self.changed(cx);
