@@ -46,6 +46,8 @@ pub struct Setup {
     /// Whether permissions can be set without following links. "Some(false)" is a server that
     /// says so, but always fails.
     pub lsetstat: Option<bool>,
+    /// The server only tidies a path when it is asked for the real one.
+    pub plain_realpath: bool,
 }
 
 enum Open {
@@ -329,7 +331,7 @@ impl Handler for FileServer {
     }
 
     async fn realpath(&mut self, id: u32, path: SftpString) -> Reply<Name> {
-        Ok(Name { id, files: vec![File::dummy(self.real(&path, true))] })
+        Ok(Name { id, files: vec![File::dummy(if self.setup.plain_realpath { tidy(&path.to_string_lossy()) } else { self.real(&path, true) })] })
     }
 
     async fn rename(&mut self, id: u32, from: SftpString, to: SftpString) -> Reply<Status> {

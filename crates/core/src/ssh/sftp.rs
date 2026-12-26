@@ -594,7 +594,9 @@ impl Server {
     /// Fails when there is a link anywhere in what was a path without them. Someone else could
     /// have put one there since the folder was read.
     async fn still_there(&self, path: &RemotePath) -> Result<(), Error> {
-        if self.canonicalize(path.clone()).await? == *path { Ok(()) } else { Err(Error::Limited(REPLACED.into())) }
+        // Some servers only tidy the path, so what is there is looked at too.
+        let (real, m) = tokio::try_join!(self.canonicalize(path.clone()), self.symlink_metadata(path.clone()))?;
+        if real == *path && !m.is_symlink() { Ok(()) } else { Err(Error::Limited(REPLACED.into())) }
     }
 
     /// Changes the permissions of a file or folder, not of what a link leads to. A path is all the

@@ -753,9 +753,10 @@ async fn properties_count_what_is_inside() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_became_a_link_is_not_followed() {
     // Without the request for it, with it, and with one that never works.
-    for lsetstat in [None, Some(true), Some(false)] {
+    for (lsetstat, plain) in [None, Some(true), Some(false)].into_iter().flat_map(|l| [(l, false), (l, true)]) {
         let mut modes = Arc::default();
         let mut w = Window::open(|f| {
+            f.plain_realpath = plain;
             (f.lsetstat, f.swap) = (lsetstat, Some(("/d/a", "/other")));
             modes = f.modes.clone();
         })
@@ -768,15 +769,16 @@ async fn a_file_that_became_a_link_is_not_followed() {
         let state = w.settled().await[0].state.clone();
         assert!(matches!(&state, State::Failed(why) if why.contains("replaced")), "{state:?}");
         let mode = |path: &str| modes.lock().unwrap().get(path).copied();
-        assert_eq!(["/d", "/d/b", "/other"].map(mode), [Some(0o750), Some(0o750), None], "{lsetstat:?}");
+        assert_eq!(["/d", "/d/b", "/other"].map(mode), [Some(0o750), Some(0o750), None], "{lsetstat:?} {plain}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_that_became_a_link_is_not_entered() {
-    for lsetstat in [None, Some(true), Some(false)] {
+    for (lsetstat, plain) in [None, Some(true), Some(false)].into_iter().flat_map(|l| [(l, false), (l, true)]) {
         let mut modes = Arc::default();
         let mut w = Window::open(|f| {
+            f.plain_realpath = plain;
             // The folder is chosen by way of a link, which is fine.
             f.links = vec![("/way", "/top")];
             (f.lsetstat, f.swap) = (lsetstat, Some(("/top/d/sub", "/other")));
@@ -790,7 +792,7 @@ async fn a_folder_that_became_a_link_is_not_entered() {
         w.ask(Ask::Permissions { paths: vec![path("/way/d")], change });
         let state = w.settled().await[0].state.clone();
         let mode = |path: &str| modes.lock().unwrap().get(path).copied();
-        assert_eq!(["/top/d", "/top/d/b", "/other", "/other/x"].map(mode), [Some(0o750), Some(0o750), None, None], "{lsetstat:?}");
+        assert_eq!(["/top/d", "/top/d/b", "/other", "/other/x"].map(mode), [Some(0o750), Some(0o750), None, None], "{lsetstat:?} {plain}");
         assert!(matches!(&state, State::Failed(why) if why.contains("replaced")), "{state:?}");
     }
 }
