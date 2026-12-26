@@ -65,11 +65,8 @@ pub struct Options {
 
 impl Options {
     pub fn new(server: &Server, settings: &Settings) -> Self {
-        let (user, password) = if server.fill_login {
-            (server.username.trim().into(), server.password.clone())
-        } else {
-            Default::default()
-        };
+        let user = if server.fill_username { server.username.trim().into() } else { String::new() };
+        let password = server.password.clone().filter(|_| server.fill_password);
         let (key, passphrase) = match &server.key {
             _ if !server.use_key => (None, None),
             KeyChoice::Default => {

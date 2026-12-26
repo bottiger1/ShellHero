@@ -289,8 +289,8 @@ impl TabView {
                 Event::Ask(question) => self.ask(question, window, cx),
                 Event::Connected(c) => {
                     self.status = Status::Connected { security: c.security };
-                    // With automatic login off, a saved password would never be used.
-                    let saved = Shared::get(cx).store.server(&self.server.id).is_some_and(|s| s.fill_login);
+                    // A saved password that is not filled in would never be used.
+                    let saved = Shared::get(cx).store.server(&self.server.id).is_some_and(|s| s.fill_password);
                     self.save_offer = c.typed_password.filter(|_| saved).map(|p| (c.user, p));
                     let had_keyboard = self.has_keyboard(window, cx);
                     if self.asking.take().is_some() && had_keyboard {

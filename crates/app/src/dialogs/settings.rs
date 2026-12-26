@@ -353,10 +353,6 @@ impl Render for SettingsForm {
             .children(self.error.clone().map(|e| problem(e, cx)))
             .child(
                 buttons()
-                    .child(Button::new("about").label("About...").on_click(|_, window, cx| {
-                        super::about::open(window, cx);
-                    }))
-                    .child(div().flex_1())
                     .child(cancel())
                     .child(save),
             );

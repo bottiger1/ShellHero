@@ -1,10 +1,14 @@
 //! Small Windows calls GPUI has no equivalent for.
 
 use gpui_kit::Window;
+use sshtabs_core::term::Rgb;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{COLORREF, HWND},
+        Graphics::Dwm::{
+            DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+        },
         UI::WindowsAndMessaging::{
             IDYES, IsIconic, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
         },
@@ -12,11 +16,28 @@ use windows::{
     core::{HSTRING, w},
 };
 
-pub fn is_minimized(window: &Window) -> bool {
+fn handle(window: &Window) -> Option<HWND> {
     match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => unsafe { IsIconic(HWND(h.hwnd.get() as *mut _)) }.as_bool(),
-        _ => false,
+        Ok(RawWindowHandle::Win32(h)) => Some(HWND(h.hwnd.get() as *mut _)),
+        _ => None,
     }
+}
+
+pub fn is_minimized(window: &Window) -> bool {
+    handle(window).is_some_and(|h| unsafe { IsIconic(h) }.as_bool())
+}
+
+/// Windows 10 only knows light and dark, and ignores the colours.
+pub fn color_title_bar(window: &Window, bar: Rgb, text: Rgb, dark: bool) {
+    let Some(handle) = handle(window) else { return };
+    let set = |what: DWMWINDOWATTRIBUTE, value: u32| {
+        // SAFETY: each of these attributes is a 32-bit value, which is copied during the call.
+        let _ = unsafe { DwmSetWindowAttribute(handle, what, (&raw const value).cast(), size_of::<u32>() as u32) };
+    };
+    let color = |c: Rgb| COLORREF(u32::from_le_bytes([c.0, c.1, c.2, 0])).0;
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark.into());
+    set(DWMWA_CAPTION_COLOR, color(bar));
+    set(DWMWA_TEXT_COLOR, color(text));
 }
 
 /// A plain Windows message, for when the app's own window is not open.

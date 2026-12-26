@@ -1,6 +1,7 @@
 pub mod dialogs;
 pub mod errors;
 pub mod icons;
+pub mod look;
 pub mod overview;
 pub mod platform;
 pub mod shared;

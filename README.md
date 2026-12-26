@@ -9,7 +9,7 @@ A simple tabbed SSH client for Windows, made to replace putty-nd. The terminal i
 - Defaults for new servers
 - Makes keys and converts PuTTY's .ppk files
 - Imports servers from putty-nd without changing it
-- Colour themes, frame rate limits, drawing with the graphics card or the CPU
+- Colour themes for the whole program, frame rate limits, drawing with the graphics card or the CPU
 
 ## Build
 

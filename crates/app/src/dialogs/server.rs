@@ -110,7 +110,7 @@ impl ServerForm {
         let mut s = self.server.clone();
         if !self.defaults {
             let host = value(&self.host, cx);
-            // Checks the host the same way as quick connect, without its user and port parts.
+            // Checks the host like an address, but without the user and port parts.
             let bracketed = if host.contains(':') { format!("[{host}]") } else { host.clone() };
             if host.contains(['@', '/', '[']) {
                 return Err("Put only the server's name or address in Host.".into());
@@ -253,23 +253,24 @@ impl Render for ServerForm {
                 })
             }))
             .child(heading("Login"))
-            .child(row("Username", small(&self.username)))
-            .child(row("Password", self.password.draw("forget-password", |f: &mut Self| &mut f.password, cx)))
             .child(row(
-                "",
-                tick(
-                    "fill-login",
-                    "Fill in the username and password automatically",
-                    self.server.fill_login,
-                    |s| &mut s.fill_login,
-                ),
+                "Username",
+                line()
+                    .child(div().flex_1().child(small(&self.username)))
+                    .child(tick("fill-username", "Auto fill", self.server.fill_username, |s| &mut s.fill_username)),
             ))
-            .when(!self.server.fill_login, |form| {
-                form.child(row("", hint("They stay saved here, but you type them each time you connect.", cx)))
-            })
+            .child(row(
+                "Password",
+                line()
+                    .child(self.password.draw("forget-password", |f: &mut Self| &mut f.password, cx).flex_1())
+                    .child(tick("fill-password", "Auto fill", self.server.fill_password, |s| &mut s.fill_password)),
+            ))
             .child(row(
                 "Private key",
-                choices("key", &["Use default", "This key"], self.key, pick(|f, i| f.key = i)),
+                line()
+                    .child(choices("key", &["Use default", "This key"], self.key, pick(|f, i| f.key = i)))
+                    .child(div().flex_1())
+                    .child(tick("use-key", "Auto fill", self.server.use_key, |s| &mut s.use_key)),
             ));
         form = match self.key {
             0 => form.child(row("", hint(default_key, cx))),
@@ -279,15 +280,6 @@ impl Render for ServerForm {
             )),
             _ => form,
         };
-        form = form
-            .child(row(
-                "",
-                tick("use-key", "Use the private key automatically", self.server.use_key, |s| &mut s.use_key),
-            ))
-            .when(!self.server.use_key, |form| {
-                form.child(row("", hint("It stays chosen here, but is not used to log in.", cx)))
-            });
-
         let mut list = column().gap_1();
         for (i, tunnel) in self.server.tunnels.iter().enumerate() {
             list = list.child(

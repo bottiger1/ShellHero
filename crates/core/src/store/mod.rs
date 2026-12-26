@@ -96,8 +96,10 @@ pub struct Server {
     pub password: Option<Secret>,
     pub key: KeyChoice,
     pub key_passphrase: Option<Secret>,
-    /// Off: the username and password are kept but asked for each time.
-    pub fill_login: bool,
+    /// Off: the username is kept but asked for each time.
+    pub fill_username: bool,
+    /// Off: the password is kept but asked for each time.
+    pub fill_password: bool,
     /// Off: the key is kept but not used.
     pub use_key: bool,
     pub tunnels: Vec<Tunnel>,
@@ -121,7 +123,8 @@ impl Default for Server {
             password: None,
             key: KeyChoice::Default,
             key_passphrase: None,
-            fill_login: true,
+            fill_username: true,
+            fill_password: true,
             use_key: true,
             tunnels: Vec::new(),
             proxy: None,
@@ -200,20 +203,6 @@ impl Settings {
             tunnels: Vec::new(),
             ..self.server_defaults.clone().unwrap_or_default()
         }
-    }
-
-    /// Reads `user@host:port` for a connection that is not saved. What was left out comes from
-    /// the defaults, except the password: that must not go to whatever address was typed.
-    pub fn quick_server(&self, text: &str) -> Result<Server, String> {
-        let typed = read_address(text)?;
-        let mut s = Server { host: typed.host, password: None, ..self.new_server() };
-        if let Some(port) = typed.port {
-            s.port = port;
-        }
-        if !typed.user.is_empty() {
-            (s.username, s.fill_login) = (typed.user, true);
-        }
-        Ok(s)
     }
 }
 
@@ -349,7 +338,13 @@ impl Store {
         Ok(Self::with(dir, data, None))
     }
 
-    fn with(dir: &Path, data: DataFile, saved: Option<String>) -> Self {
+    fn with(dir: &Path, mut data: DataFile, saved: Option<String>) -> Self {
+        for s in data.servers.iter_mut().chain(&mut data.settings.server_defaults) {
+            // One switch for both, until they were split.
+            if let Some(Value::Bool(on)) = s.extra.remove("fill_login") {
+                (s.fill_username, s.fill_password) = (on, on);
+            }
+        }
         Self {
             dir: dir.into(),
             settings: data.settings,
@@ -668,20 +663,6 @@ mod tests {
     }
 
     #[test]
-    fn quick_connect_uses_the_defaults_for_what_was_not_typed() {
-        let mut settings = Settings::default();
-        settings.server_defaults =
-            Some(Server { port: 2222, username: "admin".into(), fill_login: false, ..sample() });
-        let quick = |text| settings.quick_server(text).unwrap();
-        let s = quick("box");
-        assert_eq!((s.host.as_str(), s.port, s.username.as_str(), s.fill_login), ("box", 2222, "admin", false));
-        let s = quick("me@box:22");
-        assert_eq!((s.port, s.username.as_str(), s.fill_login), (22, "me", true));
-        // A saved password must not go to whatever address was typed.
-        assert!(s.password.is_none());
-    }
-
-    #[test]
     fn folders_can_be_arranged() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path()).unwrap();
@@ -733,7 +714,23 @@ mod tests {
     #[test]
     fn older_files_keep_logging_in_automatically() {
         let s: Server = serde_json::from_str(r#"{"host":"h","username":"me"}"#).unwrap();
-        assert!(s.fill_login && s.use_key);
+        assert!(s.fill_username && s.fill_password && s.use_key);
+    }
+
+    #[test]
+    fn the_old_switch_for_both_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = r#"{"servers":[{"host":"a","fill_login":false},{"host":"b","fill_login":true}],
+            "settings":{"server_defaults":{"fill_login":false}}}"#;
+        fs::write(dir.path().join(FILE), text).unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let fills = |s: &Server| (s.fill_username, s.fill_password);
+        assert_eq!(s.servers.iter().map(fills).collect::<Vec<_>>(), [(false, false), (true, true)]);
+        assert_eq!(fills(&s.settings.new_server()), (false, false));
+        s.servers[0].fill_username = true;
+        s.save().unwrap();
+        assert!(!fs::read_to_string(dir.path().join(FILE)).unwrap().contains("fill_login"));
+        assert_eq!(fills(&Store::open(dir.path()).unwrap().servers[0]), (true, false));
     }
 
     #[test]

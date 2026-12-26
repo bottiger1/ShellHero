@@ -569,8 +569,10 @@ fn automatic_login_can_be_turned_off_without_losing_anything() {
     let settings = Settings { default_key: Some("default".into()), ..Default::default() };
     let o = Options::new(&server, &settings);
     assert!(o.user == "me" && o.password.is_some() && o.key.is_some() && o.passphrase.is_some());
-    let o = Options::new(&Server { fill_login: false, ..server.clone() }, &settings);
-    assert!(o.user.is_empty() && o.password.is_none() && o.key.is_some());
+    let o = Options::new(&Server { fill_username: false, ..server.clone() }, &settings);
+    assert!(o.user.is_empty() && o.password.is_some() && o.key.is_some());
+    let o = Options::new(&Server { fill_password: false, ..server.clone() }, &settings);
+    assert!(o.user == "me" && o.password.is_none() && o.key.is_some());
     let o = Options::new(&Server { use_key: false, ..server.clone() }, &settings);
     assert!(o.user == "me" && o.password.is_some() && o.key.is_none() && o.passphrase.is_none());
     let o = Options::new(&Server { use_key: false, key: KeyChoice::Default, ..server }, &settings);
