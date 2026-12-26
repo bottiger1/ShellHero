@@ -1,5 +1,6 @@
 pub mod dialogs;
 pub mod errors;
+pub mod host_keys;
 pub mod icons;
 pub mod look;
 pub mod overview;

@@ -7,7 +7,10 @@ use std::{
 
 use gpui_kit::{App, Bounds};
 use sshtabs::{dialogs, errors, platform::{ask, tell}, shared::Shared, workspace};
-use sshtabs_core::store::{Drawing, Store, StoreError};
+use sshtabs_core::{
+    ssh::known_hosts::OpenSshFile,
+    store::{Drawing, Store, StoreError},
+};
 
 /// Opens the saved data, offering the previous copy when a file is damaged.
 fn open_store() -> Option<Store> {
@@ -60,6 +63,10 @@ fn main() {
     let Some(_lock) = only_copy() else { return };
     errors::start(&Store::default_dir());
     let Some(mut store) = open_store() else { return };
+    let ssh = OpenSshFile::default_path();
+    if let Err(e) = store.take_over_host_keys(&ssh) {
+        tell(&format!("The server keys you accepted before could not be read from {}: {e}\n\nSshTabs will ask about each server again.", ssh.0.display()));
+    }
     // Finds out now, rather than after something was typed.
     if let Err(e) = store.save() {
         tell(&format!(

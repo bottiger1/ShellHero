@@ -7,7 +7,9 @@ A simple tabbed SSH client for Windows, made to replace putty-nd. The terminal i
 - Local, remote and SOCKS tunnels, started and stopped per tab, with one page that lists them all
 - Post-quantum encryption when the server has it: prefer, require or off, per server
 - Encryption methods can be rejected by name
-- Defaults for new servers
+- Defaults for new servers, and quick connect without saving
+- Address, ping and packet loss in the status line
+- A list of accepted server keys, with clean-up of unused ones
 - Makes keys and converts PuTTY's .ppk files
 - Imports servers from putty-nd without changing it
 - Colour themes for the whole program, frame rate limits, drawing with the graphics card or the CPU
@@ -26,16 +28,15 @@ program is kept as `SshTabs.old.exe` until the next build.
 
 | What | Where |
 |---|---|
-| Servers, settings, themes | `SshTabs.json` beside the program, with the previous copy in `SshTabs.json.bak` |
+| Servers, settings, themes, accepted server keys | `SshTabs.json` beside the program, with the previous copy in `SshTabs.json.bak` |
 | Errors, if there were any | `SshTabs.log` beside the program |
-| Trusted server keys | `%USERPROFILE%\.ssh\known_hosts`, shared with OpenSSH |
 | New and converted keys | `%USERPROFILE%\.ssh` |
 
 Passwords are encrypted by Windows for your account, so they cannot be read on another PC. Copy
 `SshTabs.json` along with the program to take the servers with you, and type the passwords again there.
 
 The first version kept its files in `%APPDATA%\SshTabs`. They are taken over at the first start and left
-where they are.
+where they are. The same goes for what `%USERPROFILE%\.ssh\known_hosts` says about the saved servers.
 
 ## Try it without a server
 

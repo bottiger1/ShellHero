@@ -46,14 +46,14 @@ impl Setup {
         Self { dir, store }
     }
 
-    fn places(&self) -> Places {
-        Places { keys: self.dir.path().join("ssh"), known_hosts: KnownHosts(self.dir.path().join("known_hosts")) }
+    fn keys_dir(&self) -> PathBuf {
+        self.dir.path().join("ssh")
     }
 
     fn import(&mut self, raw: &RawSessions) -> Vec<String> {
         let plan = plan(raw, &self.store);
-        let places = self.places();
-        apply(plan, &mut self.store, &HashMap::new(), &places)
+        let keys_dir = self.keys_dir();
+        apply(plan, &mut self.store, &HashMap::new(), &keys_dir)
     }
 
     fn server(&self, name: &str) -> &Server {
@@ -183,9 +183,9 @@ fn keys_are_converted_once_and_shared() {
     let mut t = Setup::new();
     let found = plan(&raw, &t.store);
     assert_eq!(found.locked_keys, [PathBuf::from(&locked)]);
-    let places = t.places();
+    let keys_dir = t.keys_dir();
     let secrets = HashMap::from([(PathBuf::from(&locked), Zeroizing::new("123".to_owned()))]);
-    let problems = apply(found, &mut t.store, &secrets, &places);
+    let problems = apply(found, &mut t.store, &secrets, &keys_dir);
     assert_eq!(problems.len(), 1, "{problems:?}");
     let key = t.store.settings.default_key.clone().unwrap();
     keys::load_private(&key, None).unwrap();
@@ -198,10 +198,10 @@ fn keys_are_converted_once_and_shared() {
     assert_eq!(std::fs::read(&shared).unwrap(), before, "the original is untouched");
 
     // A second import finds the same files again.
-    let count = || std::fs::read_dir(&places.keys).unwrap().count();
+    let count = || std::fs::read_dir(&keys_dir).unwrap().count();
     let files = count();
     let mut other = Store::open(&t.dir.path().join("other")).unwrap();
-    apply(plan(&raw, &other), &mut other, &secrets, &places);
+    apply(plan(&raw, &other), &mut other, &secrets, &keys_dir);
     assert_eq!((other.settings.default_key, count()), (Some(key), files));
 }
 
@@ -216,30 +216,26 @@ fn a_default_key_chosen_in_the_app_is_kept() {
 }
 
 #[test]
-fn colours_and_font_become_defaults_and_differences_stay_with_servers() {
+fn colours_and_font_become_the_settings() {
     let mut t = Setup::new();
     t.import(&raw(&[
         (DEFAULTS, &[("Font", "Cascadia Mono"), ("FontHeight", "-16"), ("Colour2", "1,2,3"), ("Colour14", "4,5,6"), ("Colour15", "7,8,9")]),
         ("same", &[("HostName", "h")]),
         ("odd", &[("HostName", "h"), ("Colour0", "9,9,9")]),
-        ("odd2", &[("HostName", "h"), ("Colour0", "9,9,9")]),
-        ("junk", &[("HostName", "h"), ("Colour2", "300,x")]),
     ]));
     let s = &t.store.settings;
     assert_eq!((s.font.as_str(), s.font_size, s.theme.as_str()), ("Cascadia Mono", 12., "From putty-nd"));
-    let theme = t.store.theme_for(t.server("same"));
+    let theme = t.store.theme();
     assert_eq!((theme.background, theme.colors[4], theme.colors[12]), (Rgb(1, 2, 3), Rgb(4, 5, 6), Rgb(7, 8, 9)));
-    assert_eq!(t.server("same").theme, None);
-    assert_eq!(t.server("odd").theme.as_deref(), Some("From putty-nd: odd"));
-    assert_eq!(t.server("odd2").theme, t.server("odd").theme);
-    assert_eq!(t.store.theme_for(t.server("junk")).background, Rgb(0, 0, 0));
+    // One theme for everything, so what a single session changed is left out.
+    assert_eq!(t.store.custom_themes.len(), 1);
 }
 
 #[test]
 fn unchanged_colours_use_the_built_in_theme() {
     let mut t = Setup::new();
     t.import(&raw(&[("s", &[("HostName", "h")])]));
-    assert_eq!((t.store.settings.theme.as_str(), t.store.custom_themes.len(), &t.server("s").theme), (DEFAULT_THEME, 0, &None));
+    assert_eq!((t.store.settings.theme.as_str(), t.store.custom_themes.len()), (DEFAULT_THEME, 0));
 }
 
 #[test]
@@ -248,8 +244,8 @@ fn second_run_leaves_existing_servers_unticked() {
     let mut t = Setup::new();
     let mut first = plan(&raw, &t.store);
     first.servers[1].import = false;
-    let places = t.places();
-    apply(first, &mut t.store, &HashMap::new(), &places);
+    let keys_dir = t.keys_dir();
+    apply(first, &mut t.store, &HashMap::new(), &keys_dir);
     let second = plan(&raw, &t.store);
     let ticks: Vec<_> = second.servers.iter().map(|c| (c.server.folder.as_str(), c.exists, c.import)).collect();
     assert_eq!(ticks, [("F", true, false), ("", false, true)]);
@@ -326,7 +322,7 @@ fn trusted_keys_move_over_without_replacing_any() {
         ("skipped", &[("HostName", "c.example")]),
     ]);
     let mut t = Setup::new();
-    let known = t.places().known_hosts;
+    let known = t.store.known_hosts.clone();
     // Several, because half of all keys have the sign bit set.
     for _ in 0..8 {
         let key = new(Algorithm::Ed25519);
@@ -341,18 +337,17 @@ fn trusted_keys_move_over_without_replacing_any() {
     raw.host_keys.push(("rsa2@22:a.example".into(), "junk".into()));
     raw.host_keys.push(("dss@22:a.example".into(), "0x1,0x2,0x3,0x4".into()));
     let mine = new(Algorithm::Ed25519);
-    known.add("b.example", 2222, &mine).unwrap();
+    known.add("b.example", 2222, &mine);
     let mut found = plan(&raw, &t.store);
     found.servers[2].import = false;
-    let places = t.places();
-    assert!(apply(found, &mut t.store, &HashMap::new(), &places).is_empty());
-    let text = std::fs::read_to_string(&known.0).unwrap();
-    assert_eq!(text.lines().count(), 3);
-    assert!(text.contains(&format!("a.example {}", ed.to_openssh().unwrap().trim())));
+    let keys_dir = t.keys_dir();
+    assert!(apply(found, &mut t.store, &HashMap::new(), &keys_dir).is_empty());
+    assert_eq!(known.all().len(), 3);
+    assert_eq!(known.check("a.example", 22, &ed), Verdict::Known);
     use crate::ssh::known_hosts::Verdict;
-    assert_eq!(known.check("a.example", 22, &rsa).unwrap(), Verdict::Known);
-    assert_eq!(known.check("b.example", 2222, &mine).unwrap(), Verdict::Known);
-    assert_eq!(known.check("c.example", 22, &ed).unwrap(), Verdict::Unknown);
+    assert_eq!(known.check("a.example", 22, &rsa), Verdict::Known);
+    assert_eq!(known.check("b.example", 2222, &mine), Verdict::Known);
+    assert_eq!(known.check("c.example", 22, &ed), Verdict::Unknown);
 }
 
 /// Looks at this PC's real putty-nd settings and prints counts only. Changes nothing.

@@ -9,8 +9,9 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Input, InputState},
+        scroll::ScrollableElement as _,
     },
-    div, prelude::*,
+    div, prelude::*, px,
 };
 use sshtabs_core::{
     keys::{self, KeyError, KeyKind, KeyPair},
@@ -32,7 +33,7 @@ struct Shown {
     about: &'static str,
 }
 
-struct KeysForm {
+pub struct KeysForm {
     page: usize,
     rsa: bool,
     name: Entity<InputState>,
@@ -46,13 +47,19 @@ struct KeysForm {
     busy: bool,
     error: Option<String>,
     shown: Option<Shown>,
+    /// It fills a tab instead of a window.
+    tab: bool,
     /// Set when another form is waiting for the converted key.
     done: Option<OnKey>,
 }
 
+/// Whether a key saved here would be in the way of another one.
+fn taken(path: &Path) -> bool {
+    path.exists() || path.with_added_extension("pub").exists()
+}
+
 /// A path in the .ssh folder that is not taken yet.
 fn free_name(stem: &str) -> PathBuf {
-    let taken = |p: &Path| p.exists() || p.with_added_extension("pub").exists();
     (1..)
         .map(|n| ssh_dir().join(if n == 1 { stem.to_owned() } else { format!("{stem}-{n}") }))
         .find(|p| !taken(p))
@@ -74,14 +81,15 @@ fn form(window: &mut Window, cx: &mut App) -> KeysForm {
         busy: false,
         error: None,
         shown: None,
+        tab: false,
         done: None,
     }
 }
 
-pub fn open(window: &mut Window, cx: &mut App) {
-    let form = form(window, cx);
-    let form = cx.new(|_| form);
-    super::show("Keys", 600., form, |_, _, _| {}, window, cx);
+/// The contents of the Keys tab.
+pub fn page(window: &mut Window, cx: &mut App) -> Entity<KeysForm> {
+    let form = KeysForm { tab: true, ..form(window, cx) };
+    cx.new(|_| form)
 }
 
 /// Lets the user choose a private key. A .ppk is converted first.
@@ -153,6 +161,13 @@ impl KeysForm {
                             window.defer(cx, move |window, cx| done(path, window, cx));
                         }
                         for input in [&this.pass, &this.again, &this.old_pass] {
+                            input.update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        // So that the next key does not start with a name that is taken.
+                        let stem = if this.rsa { "id_rsa" } else { "id_ed25519" };
+                        let next = free_name(stem).display().to_string();
+                        this.name.update(cx, |i, cx| i.set_value(next, window, cx));
+                        for input in [&this.source, &this.target] {
                             input.update(cx, |i, cx| i.set_value("", window, cx));
                         }
                         this.shown = Some(shown);
@@ -252,6 +267,13 @@ impl Render for KeysForm {
             form.child(row("New passphrase", small(&self.pass).mask_toggle()))
                 .child(row("Repeat it", small(&self.again).mask_toggle()))
         };
+        let in_use = |input: &Entity<InputState>| {
+            let path = value(input, cx);
+            (!path.is_empty() && taken(Path::new(&path)))
+                .then(|| row("", problem("A key with this name already exists. It will not be replaced: choose another name.", cx)))
+        };
+        let (name_used, target_used) = (in_use(&self.name), in_use(&self.target));
+        let (name_taken, target_taken) = (name_used.is_some(), target_used.is_some());
         let mut form = column();
         if self.done.is_none() {
             let this = this.clone();
@@ -283,9 +305,10 @@ impl Render for KeysForm {
                     ))
                     .child(row("", hint("Ed25519 is best. Use RSA only for old servers that need it.", cx)))
                     .child(row("Save as", small(&self.name)))
+                    .children(name_used)
                     .child(row("Comment", small(&self.comment)));
                 passes(form).child(buttons().child(
-                    Button::new("generate").primary().label("Generate").loading(self.busy).disabled(self.busy).on_click(
+                    Button::new("generate").primary().label("Generate").loading(self.busy).disabled(self.busy || name_taken).on_click(
                         cx.listener(|this, _, window, cx| this.generate(window, cx)),
                     ),
                 ))
@@ -307,6 +330,7 @@ impl Render for KeysForm {
                     .child(row("PuTTY key", line().child(div().flex_1().child(small(&self.source))).child(browse)))
                     .child(row("Its passphrase", small(&self.old_pass).mask_toggle()))
                     .child(row("Save as", small(&self.target)))
+                    .children(target_used)
                     .child(row(
                         "",
                         Checkbox::new("change-pass")
@@ -319,7 +343,7 @@ impl Render for KeysForm {
                     ));
                 let form = if self.change_pass { passes(form) } else { form };
                 form.child(buttons().child(
-                    Button::new("convert").primary().label("Convert").loading(self.busy).disabled(self.busy).on_click(
+                    Button::new("convert").primary().label("Convert").loading(self.busy).disabled(self.busy || target_taken).on_click(
                         cx.listener(|this, _, window, cx| this.convert(window, cx)),
                     ),
                 ))
@@ -361,6 +385,10 @@ impl Render for KeysForm {
                         move |_, _, cx| crate::shared::copy(copy.clone(), cx),
                     ))),
             );
+        }
+        if self.tab {
+            // The outer element keeps its height, so that the form inside can scroll.
+            return div().size_full().child(column().p_4().child(form.max_w(px(640.))).overflow_y_scrollbar());
         }
         super::sheet(form, div(), window)
     }

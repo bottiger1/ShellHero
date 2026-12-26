@@ -329,18 +329,16 @@ mod tests {
     struct Tab {
         to: UnboundedSender<ToTab>,
         from: UnboundedReceiver<FromTab>,
-        _dir: tempfile::TempDir,
     }
 
     impl Tab {
         fn open(server: &TestServer) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let options = options(server, &dir);
-            options.known_hosts.add("127.0.0.1", server.port, &server.key).unwrap();
+            let options = options(server);
+            options.known_hosts.add("127.0.0.1", server.port, &server.key);
             let (to, from) = start(Handle::current(), 1000, built_in()[0].clone()).unwrap();
             to.send(ToTab::Resize { cols: 40, rows: 10, cell_w: 10, cell_h: 20 }).unwrap();
             to.send(ToTab::Connect(Box::new(options))).unwrap();
-            Self { to, from, _dir: dir }
+            Self { to, from }
         }
 
         async fn next(&mut self) -> FromTab {
@@ -407,14 +405,32 @@ mod tests {
         tab.event(|e| matches!(e, Event::Closed(_))).await;
         let f = tab.shows("before").await;
         assert!(!f.mouse_taken && f.cursor.is_some());
-        let dir = tempfile::tempdir().unwrap();
-        let again = options(&server, &dir);
-        again.known_hosts.add("127.0.0.1", server.port, &server.key).unwrap();
+        let again = options(&server);
+        again.known_hosts.add("127.0.0.1", server.port, &server.key);
         tab.to.send(ToTab::Connect(Box::new(again))).unwrap();
         tab.event(|e| matches!(e, Event::Connected(_))).await;
         tab.to.send(ToTab::Text("after".into())).unwrap();
         let f = tab.shows("after").await;
         assert!(f.rows.iter().any(|r| r.iter().any(|r| r.text.contains("before"))));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconnects_while_connected() {
+        let server = TestServer::start(Setup::default()).await;
+        let mut tab = Tab::open(&server);
+        tab.event(|e| matches!(e, Event::Connected(_))).await;
+        tab.event(|e| matches!(e, Event::Link(l) if l.ping.is_some() && l.loss == Some(0))).await;
+        let again = options(&server);
+        again.known_hosts.add("127.0.0.1", server.port, &server.key);
+        tab.to.send(ToTab::Connect(Box::new(again))).unwrap();
+        // The end of the first connection is not reported, or the tab would look closed.
+        tab.event(|e| {
+            assert!(!matches!(e, Event::Closed(_)));
+            matches!(e, Event::Connected(_))
+        })
+        .await;
+        tab.to.send(ToTab::Text("after".into())).unwrap();
+        tab.shows("after").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

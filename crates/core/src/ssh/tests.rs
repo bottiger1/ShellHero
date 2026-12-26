@@ -261,32 +261,29 @@ impl server::Handler for Peer {
 struct Tab {
     commands: mpsc::UnboundedSender<Command>,
     events: mpsc::Receiver<Event>,
-    dir: tempfile::TempDir,
 }
 
-pub(crate) fn options(server: &TestServer, dir: &tempfile::TempDir) -> Options {
+pub(crate) fn options(server: &TestServer) -> Options {
     Options {
         host: "127.0.0.1".into(),
         port: server.port,
         password: Some(Secret::new(PASSWORD).unwrap()),
-        known_hosts: KnownHosts(dir.path().join("known_hosts")),
-        ..Options::new(&Server { username: "me".into(), ..Default::default() }, &Settings::default())
+        ..Options::new(&Server { username: "me".into(), ..Default::default() }, &Settings::default(), &KnownHosts::default())
     }
 }
 
 impl Tab {
     /// Connects to a server whose key is already trusted.
     fn open(server: &TestServer, change: impl FnOnce(&mut Options)) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let mut options = options(server, &dir);
-        options.known_hosts.add("127.0.0.1", server.port, &server.key).unwrap();
+        let mut options = options(server);
+        options.known_hosts.add("127.0.0.1", server.port, &server.key);
         change(&mut options);
-        Self::with(options, dir)
+        Self::with(options)
     }
 
-    fn with(options: Options, dir: tempfile::TempDir) -> Self {
+    fn with(options: Options) -> Self {
         let (commands, events) = connect(options, &tokio::runtime::Handle::current());
-        Self { commands, events, dir }
+        Self { commands, events }
     }
 
     async fn next(&mut self) -> Event {
@@ -388,8 +385,9 @@ net_test!(key_login_with_and_without_passphrase, {
                 ..Default::default()
             })
             .await;
+            let keys_dir = tempfile::tempdir().unwrap();
             let mut tab = Tab::open(&server, |o| {
-                let path = o.known_hosts.0.with_file_name("id");
+                let path = keys_dir.path().join("id");
                 key.save_new(&path).unwrap();
                 o.key = Some(path);
             });
@@ -478,8 +476,9 @@ net_test!(saved_password_is_not_sent_as_the_code_after_a_key, {
         ..Default::default()
     })
     .await;
+    let keys_dir = tempfile::tempdir().unwrap();
     let mut tab = Tab::open(&server, |o| {
-        let path = o.known_hosts.0.with_file_name("id");
+        let path = keys_dir.path().join("id");
         key.save_new(&path).unwrap();
         o.key = Some(path);
     });
@@ -525,22 +524,20 @@ net_test!(cancelling_a_question_ends_the_connection, {
 
 net_test!(unknown_host_asks_and_is_remembered, {
     let server = TestServer::start(Setup::default()).await;
-    let dir = tempfile::tempdir().unwrap();
-    let opts = options(&server, &dir);
-    let mut tab = Tab::with(opts.clone(), dir);
+    let opts = options(&server);
+    let mut tab = Tab::with(opts.clone());
     let Question::HostKey { fingerprint, reply, .. } = tab.question().await else { panic!() };
     assert_eq!(fingerprint, server.key.fingerprint(HashAlg::Sha256).to_string());
     assert!(server.seen().is_empty(), "nothing may be sent before the answer");
     reply.send(true).unwrap();
     tab.connected().await;
-    let mut again = Tab::with(opts, std::mem::replace(&mut tab.dir, tempfile::tempdir().unwrap()));
+    let mut again = Tab::with(opts);
     again.connected().await;
 });
 
 net_test!(refused_host_key_sends_nothing, {
     let server = TestServer::start(Setup::default()).await;
-    let dir = tempfile::tempdir().unwrap();
-    let mut tab = Tab::with(options(&server, &dir), dir);
+    let mut tab = Tab::with(options(&server));
     let Question::HostKey { reply, .. } = tab.question().await else { panic!() };
     reply.send(false).unwrap();
     assert_eq!(tab.closed().await.kind, EndKind::Normal);
@@ -549,10 +546,9 @@ net_test!(refused_host_key_sends_nothing, {
 
 net_test!(changed_host_key_blocks_before_any_password, {
     let (server, other) = (TestServer::start(Setup::default()).await, TestServer::start(Setup::default()).await);
-    let dir = tempfile::tempdir().unwrap();
-    let opts = options(&server, &dir);
-    opts.known_hosts.add("127.0.0.1", server.port, &other.key).unwrap();
-    let end = Tab::with(opts, dir).closed().await;
+    let opts = options(&server);
+    opts.known_hosts.add("127.0.0.1", server.port, &other.key);
+    let end = Tab::with(opts).closed().await;
     assert!(matches!(end.kind, EndKind::HostKeyChanged { ref old, .. } if old.len() == 1), "{end:?}");
     assert!(server.seen().is_empty());
 });
@@ -567,15 +563,15 @@ fn automatic_login_can_be_turned_off_without_losing_anything() {
         ..Default::default()
     };
     let settings = Settings { default_key: Some("default".into()), ..Default::default() };
-    let o = Options::new(&server, &settings);
+    let o = Options::new(&server, &settings, &KnownHosts::default());
     assert!(o.user == "me" && o.password.is_some() && o.key.is_some() && o.passphrase.is_some());
-    let o = Options::new(&Server { fill_username: false, ..server.clone() }, &settings);
+    let o = Options::new(&Server { fill_username: false, ..server.clone() }, &settings, &KnownHosts::default());
     assert!(o.user.is_empty() && o.password.is_some() && o.key.is_some());
-    let o = Options::new(&Server { fill_password: false, ..server.clone() }, &settings);
+    let o = Options::new(&Server { fill_password: false, ..server.clone() }, &settings, &KnownHosts::default());
     assert!(o.user == "me" && o.password.is_none() && o.key.is_some());
-    let o = Options::new(&Server { use_key: false, ..server.clone() }, &settings);
+    let o = Options::new(&Server { use_key: false, ..server.clone() }, &settings, &KnownHosts::default());
     assert!(o.user == "me" && o.password.is_some() && o.key.is_none() && o.passphrase.is_none());
-    let o = Options::new(&Server { use_key: false, key: KeyChoice::Default, ..server }, &settings);
+    let o = Options::new(&Server { use_key: false, key: KeyChoice::Default, ..server }, &settings, &KnownHosts::default());
     assert!(o.key.is_none());
 }
 
@@ -634,8 +630,7 @@ net_test!(post_quantum_settings, {
 net_test!(losing_the_connection_closes_questions, {
     // While asking about the server's key.
     let server = TestServer::start(Setup::default()).await;
-    let dir = tempfile::tempdir().unwrap();
-    let mut tab = Tab::with(options(&server, &dir), dir);
+    let mut tab = Tab::with(options(&server));
     let question = tab.question().await;
     let start = Instant::now();
     server.cut();

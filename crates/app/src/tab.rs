@@ -17,7 +17,7 @@ use gpui_kit::{
 use sshtabs_core::{
     live::{self, FromTab, ToTab},
     pacer::{Pacer, WindowState, on_battery},
-    ssh::{Command, End, EndKind, Event, Options, Question, Security, TunnelStatus, known_hosts::KnownHosts},
+    ssh::{Command, End, EndKind, Event, Link, Options, Question, Security, TunnelStatus},
     store::{PqMode, Secret, Server},
     term::{self, Found, Frame, KeyPress, Mods, MouseAction},
 };
@@ -26,7 +26,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     platform,
-    shared::{self, Shared, theme_for},
+    shared::{self, Shared},
     terminal_view::{Painter, hsla},
 };
 
@@ -46,6 +46,8 @@ pub enum Status {
 pub enum TabEvent {
     /// The title, status or tunnels changed.
     Changed,
+    /// Only the ping or packet loss did.
+    Measured,
 }
 
 enum Asking {
@@ -73,6 +75,8 @@ pub struct TabView {
     pub name: Option<String>,
     pub status: Status,
     pub tunnels: Vec<TunnelStatus>,
+    /// Nothing measured yet, or not connected, is empty.
+    pub link: Link,
     to: UnboundedSender<ToTab>,
     frame: Option<Box<Frame>>,
     painter: Option<Painter>,
@@ -124,7 +128,7 @@ impl TabView {
         let started = live::start(
             shared.runtime.clone(),
             shared.store.settings.scrollback,
-            theme_for(cx, &server),
+            shared.store.theme(),
         );
         let limits = Shared::settings(cx).frame_limits;
         let (to, status, receive) = match started {
@@ -158,6 +162,7 @@ impl TabView {
             name: None,
             status,
             tunnels: Vec::new(),
+            link: Link::default(),
             to,
             frame: None,
             painter: None,
@@ -198,7 +203,7 @@ impl TabView {
             cx.observe_global_in::<Shared>(window, |this, _, cx| {
                 this.pacer.limits = Shared::settings(cx).frame_limits;
                 this.painter = None;
-                this.send(ToTab::Theme(theme_for(cx, &this.server)));
+                this.send(ToTab::Theme(Shared::get(cx).store.theme()));
                 cx.notify();
             }),
         ]
@@ -313,12 +318,13 @@ impl TabView {
         if let Some(saved) = store.server(&self.server.id) {
             self.server = saved.clone();
         }
-        let options = Options::new(&self.server, &store.settings);
+        let options = Options::new(&self.server, &store.settings, &store.known_hosts);
         self.send(ToTab::Connect(Box::new(options)));
         self.status = Status::Connecting;
         self.asking = None;
         self.save_offer = None;
         self.tunnels.clear();
+        self.link = Link::default();
         self.changed(cx);
     }
 
@@ -332,6 +338,7 @@ impl TabView {
         self.asking = None;
         self.save_offer = None;
         self.tunnels.clear();
+        self.link = Link::default();
         self.changed(cx);
     }
 
@@ -350,8 +357,12 @@ impl TabView {
                 }
             }
             FromTab::Session(event) => match event {
-                Event::Ask(question) => self.ask(question, window, cx),
+                Event::Ask(question) => {
+                    Self::save_host_keys(cx);
+                    self.ask(question, window, cx);
+                }
                 Event::Connected(c) => {
+                    Self::save_host_keys(cx);
                     self.status = Status::Connected { security: c.security };
                     // A saved password that is not filled in would never be used.
                     let saved = Shared::get(cx).store.server(&self.server.id).is_some_and(|s| s.fill_password);
@@ -366,7 +377,12 @@ impl TabView {
                     self.tunnels = tunnels;
                     self.changed(cx);
                 }
+                Event::Link(link) => {
+                    self.link = link;
+                    cx.emit(TabEvent::Measured);
+                }
                 Event::Closed(end) => {
+                    Self::save_host_keys(cx);
                     // Not when the user is typing in another tab or a dialog.
                     let had_keyboard = self.has_keyboard(window, cx);
                     self.closed(end, cx);
@@ -716,9 +732,9 @@ impl TabView {
         };
         let card = match asking {
             Asking::HostKey { host, kind, fingerprint, .. } => card
-                .child(heading("First connection to this server".into()))
+                .child(heading("Unknown server".into()))
                 .child(format!(
-                    "SshTabs has not connected to {host} before, so it cannot tell whether this is really that server. If you can, compare this fingerprint with the one the server's owner gave you."
+                    "SshTabs has no key on record for {host}, so it cannot tell whether this is really that server. If you can, compare this fingerprint with the one the server's owner gave you."
                 ))
                 .child(
                     div()
@@ -858,14 +874,22 @@ impl TabView {
         }
     }
 
+    /// Connecting adds to the accepted keys and notes when they were used.
+    fn save_host_keys(cx: &mut App) {
+        if let Err(e) = Shared::change(cx, |_| {}) {
+            shared::notice(e, cx);
+        }
+    }
+
     /// Removes the key on record, after which connecting asks about the new one.
     fn forget_key(&mut self, cx: &mut Context<Self>) {
         let Status::Closed(End { kind: EndKind::HostKeyChanged { host, port, .. }, .. }) = &self.status else {
             return;
         };
-        match KnownHosts::default_path().remove(host, *port) {
-            Ok(_) => self.connect(cx),
-            Err(e) => crate::alert(&format!("The old key could not be removed: {e}."), cx),
+        let (host, port) = (host.clone(), *port);
+        match Shared::change(cx, |store| store.known_hosts.remove(&host, port)) {
+            Ok(()) => self.connect(cx),
+            Err(e) => crate::alert(&e, cx),
         }
     }
 }
@@ -897,7 +921,7 @@ impl Render for TabView {
         let background = self
             .frame
             .as_ref()
-            .map_or_else(|| theme_for(cx, &self.server).background, |f| f.bg);
+            .map_or_else(|| Shared::get(cx).store.theme().background, |f| f.bg);
         // Only for the mouse pointer and the highlight. The clicks are handled by the terminal.
         let bar = self.frame.as_ref().filter(|f| f.position.total > f.position.shown).map(|f| {
             let ink = hsla(f.fg);

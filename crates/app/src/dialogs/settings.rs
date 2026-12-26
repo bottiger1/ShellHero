@@ -10,13 +10,13 @@ use gpui_kit::{
     div, point, prelude::*, px,
 };
 use sshtabs_core::{
-    store::{Drawing, PqMode, Server, Settings, Theme},
+    store::{Drawing, PqMode, Settings, Theme},
     term::{Frame, MAX_HISTORY_BYTES, Term, history_bytes, most_history_lines},
 };
 
 use super::{
     SecretField, buttons, cancel, choices, column, dropdown, hint, line, problem, row,
-    server::{key_file, key_row}, text, value,
+    server::{key_file, key_row}, text, themes::ThemeEditor, value,
 };
 use crate::{
     shared::Shared,
@@ -30,11 +30,11 @@ const FONTS: [&str; 16] = [
     "Source Code Pro", "Ubuntu Mono",
 ];
 
-const PAGES: [&str; 5] = ["Login", "Servers", "Connection", "Terminal", "Drawing"];
+const PAGES: [&str; 5] = ["Login", "Servers", "Connection", "Appearance", "Drawing"];
 const LOGIN: usize = 0;
 const SERVERS: usize = 1;
 const CONNECTION: usize = 2;
-const TERMINAL: usize = 3;
+const APPEARANCE: usize = 3;
 const DRAWING: usize = 4;
 
 struct SettingsForm {
@@ -49,6 +49,7 @@ struct SettingsForm {
     screen: Entity<InputState>,
     background: Entity<InputState>,
     battery: Entity<InputState>,
+    themes: Entity<ThemeEditor>,
     preview: Option<(Theme, Box<Frame>)>,
     painter: Option<(String, f32, Painter)>,
     error: Option<String>,
@@ -78,11 +79,15 @@ pub fn open(window: &mut Window, cx: &mut App) {
         background: text(&limit(s.frame_limits.background), "No extra limit", window, cx),
         battery: text(&limit(s.frame_limits.battery), "No extra limit", window, cx),
         settings: s,
+        themes: cx.new(|cx| ThemeEditor::new(window, cx)),
         preview: None,
         painter: None,
         error: None,
     };
-    let form = cx.new(|_| form);
+    let form = cx.new(|cx| {
+        cx.observe(&form.themes, |_, _, cx| cx.notify()).detach();
+        form
+    });
     super::show("Settings", 860., form, SettingsForm::save, window, cx);
 }
 
@@ -109,8 +114,9 @@ impl SettingsForm {
         s.keepalive_seconds = number(&value(&self.keepalive, cx), "The keepalive", 0, 3600).map_err(on(CONNECTION))?;
         let font = value(&self.font, cx);
         s.font = if font.is_empty() { Settings::default().font } else { font };
-        s.font_size = number(&value(&self.font_size, cx), "The font size", 5., 72.).map_err(on(TERMINAL))?;
-        s.scrollback = number(&value(&self.scrollback, cx), "The scrollback", 0, 1_000_000).map_err(on(TERMINAL))?;
+        s.font_size = number(&value(&self.font_size, cx), "The font size", 5., 72.).map_err(on(APPEARANCE))?;
+        s.scrollback = number(&value(&self.scrollback, cx), "The scrollback", 0, 1_000_000).map_err(on(APPEARANCE))?;
+        self.themes.read(cx).check().map_err(on(APPEARANCE))?;
         let limit = |input, name| limit(&value(input, cx), name).map_err(on(DRAWING));
         s.frame_limits.screen = limit(&self.screen, "The frame limit")?;
         s.frame_limits.background = limit(&self.background, "The background limit")?;
@@ -120,12 +126,14 @@ impl SettingsForm {
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = self.read(cx).and_then(|new| {
+            let themes = self.themes.clone();
+            let themes = themes.read(cx).edits();
             Shared::change(cx, |store| {
                 // These are changed in their own windows, which may have been used meanwhile.
                 let old = &store.settings;
-                let (theme, rejected_methods) = (old.theme.clone(), old.rejected_methods.clone());
-                let server_defaults = old.server_defaults.clone();
-                store.settings = Settings { theme, rejected_methods, server_defaults, ..new };
+                let (rejected_methods, server_defaults) = (old.rejected_methods.clone(), old.server_defaults.clone());
+                store.settings = Settings { rejected_methods, server_defaults, ..new };
+                themes.save(store);
             })
             .map_err(|e| (self.page, e))
         });
@@ -145,7 +153,7 @@ impl SettingsForm {
         if !self.painter.as_ref().is_some_and(fresh) {
             self.painter = Some((family.clone(), points, Painter::new(family.clone(), points, window)));
         }
-        let theme = Shared::get(cx).store.theme_for(&Server::default());
+        let theme = self.themes.read(cx).theme().clone();
         if self.preview.as_ref().is_none_or(|(t, _)| *t != theme) {
             let mut term = Term::new(60, SAMPLE_ROWS, 0).ok()?;
             term.set_theme(&theme).ok()?;
@@ -254,7 +262,7 @@ impl Render for SettingsForm {
             PqMode::Require => "Refuses servers that do not have post-quantum encryption.",
             PqMode::Off => "Never offers it. Only for servers that misbehave.",
         };
-        let preview = (self.page == TERMINAL).then(|| self.font_preview(window, cx)).flatten();
+        let preview = (self.page == APPEARANCE).then(|| self.font_preview(window, cx)).flatten();
         let memory = self.memory_use(window, cx);
         let rejected = match Shared::settings(cx).rejected_methods.len() {
             0 => "All are allowed.".to_string(),
@@ -312,7 +320,8 @@ impl Render for SettingsForm {
                     "Nagle's algorithm",
                     choices("nagle", &["Off", "On"], self.settings.nagle as usize, pick(|s, i| s.nagle = i == 1)),
                 )),
-            TERMINAL => column()
+            APPEARANCE => column()
+                .child(ThemeEditor::choice(&self.themes, cx))
                 .child(row("Font", {
                     let (target, names) = (self.font.clone(), fonts.clone());
                     line()
@@ -324,17 +333,12 @@ impl Render for SettingsForm {
                         .child(div().w(px(70.)).child(small(&self.font_size)))
                 }))
                 .children(preview.map(|p| row("Preview", p)))
+                .children(ThemeEditor::details(&self.themes, cx))
                 .child(row(
                     "Scrollback",
                     line().child(short(&self.scrollback)).child(div().text_sm().child("lines, for new tabs")),
                 ))
-                .children(memory.map(|text| row("", hint(text, cx))))
-                .child(row(
-                    "Colours",
-                    line().child(Button::new("colours").small().outline().label("Choose colours...").on_click(
-                        |_, window, cx| super::themes::open(window, cx),
-                    )),
-                )),
+                .children(memory.map(|text| row("", hint(text, cx)))),
             _ => column()
                 .child(row(
                     "Draw with",

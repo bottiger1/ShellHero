@@ -4,7 +4,7 @@
 //!   cargo run --release --example demo_server -- <empty folder>
 //!
 //! It fills the folder with saved servers that point to it. Copy SshTabs.exe there and start it
-//! with APPDATA and USERPROFILE set to that folder, so that it cannot touch real settings or
+//! with APPDATA and USERPROFILE set to that folder, so that it cannot read real settings or
 //! known_hosts.
 
 use std::{borrow::Cow, collections::HashMap, io::{Read, Write}, path::PathBuf, sync::Arc, time::Duration};
@@ -190,7 +190,7 @@ async fn main() {
     store.servers = vec![
         // The second tunnel wants a port that is in use, so it fails.
         Server { tunnels: vec![tunnel(47022, "works"), tunnel(modern, "fails")], ..server("web-1", "Work", modern) },
-        Server { theme: Some("Mine".into()), ..server("db-1", "Work/Databases", modern) },
+        server("db-1", "Work/Databases", modern),
         Server { post_quantum: Some(PqMode::Require), ..server("old box", "Work", old) },
         server("classic", "Personal", old),
         Server { password: None, ..server("asks", "Personal", modern) },

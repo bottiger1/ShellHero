@@ -200,9 +200,6 @@ impl Render for ServerForm {
         let this = cx.entity();
         let store = &Shared::get(cx).store;
         let folders: Vec<_> = store.all_folders().into_iter().map(Into::into).collect();
-        let themes: Vec<gpui_kit::SharedString> = std::iter::once("Use default".into())
-            .chain(store.themes().into_iter().map(|t| t.name.into()))
-            .collect();
         let default_key = match &store.settings.default_key {
             Some(path) => format!("The default key is {}.", path.display()),
             None => "No default key is set yet. You can choose one in Settings.".into(),
@@ -348,20 +345,6 @@ impl Render for ServerForm {
                     self.proxy_password.draw("forget-proxy", |f: &mut Self| &mut f.proxy_password, cx),
                 ));
         }
-        let names = themes.clone();
-        let current: gpui_kit::SharedString = self.server.theme.clone().map_or("Use default".into(), Into::into);
-        let form = form.child(heading("Look"))
-            .child(row(
-                "Colours",
-                dropdown("theme", current, themes, move |i, _, cx| {
-                    let name = (i > 0).then(|| names[i].to_string());
-                    this.update(cx, |this, cx| {
-                        this.server.theme = name;
-                        cx.notify();
-                    });
-                }),
-            ))
-            ;
         let save = Button::new("save").primary().label("Save").on_click(
             cx.listener(|this, _, window, cx| this.save(window, cx)),
         );

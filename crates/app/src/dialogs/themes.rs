@@ -1,19 +1,19 @@
 //! Choosing, copying and changing colours.
 
 use gpui_kit::{
-    App, Context, Entity, Hsla, Render, Rgba, Subscription, Window,
+    App, Context, Div, Entity, Hsla, Rgba, Subscription, Window,
     component::{
-        Sizable as _, WindowExt as _,
-        button::{Button, ButtonVariants as _},
+        Sizable as _,
+        button::Button,
         checkbox::Checkbox,
         color_picker::{ColorPicker, ColorPickerState},
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
     },
     div, prelude::*,
 };
-use sshtabs_core::{store::{Theme, built_in}, term::Rgb};
+use sshtabs_core::{store::{Store, Theme, built_in}, term::Rgb};
 
-use super::{buttons, cancel, column, dropdown, hint, line, problem, row, text, value};
+use super::{dropdown, hint, line, row, text, value};
 use crate::{shared::Shared, terminal_view::hsla};
 
 const NAMES: [&str; 20] = [
@@ -38,49 +38,73 @@ fn rgb(color: Hsla) -> Rgb {
     Rgb(byte(c.r), byte(c.g), byte(c.b))
 }
 
-struct ThemesForm {
-    /// The name before editing. `None` while looking at a built-in theme.
-    editing: Option<String>,
-    theme: Theme,
+/// The theme part of the settings. Nothing is saved until the settings are.
+pub struct ThemeEditor {
+    themes: Vec<Theme>,
+    /// The first ones came with the app and cannot be changed.
+    built_in: usize,
+    at: usize,
+    /// The user's own when this was opened, to tell which are new.
+    before: Vec<String>,
     name: Entity<InputState>,
     pickers: Vec<Entity<ColorPickerState>>,
     changes: Vec<Subscription>,
-    error: Option<String>,
+    _renames: Subscription,
 }
 
-pub fn open(window: &mut Window, cx: &mut App) {
-    let theme = Shared::get(cx).store.theme_for(&Default::default());
-    let form = cx.new(|cx| {
-        let mut form = ThemesForm {
-            editing: None,
-            name: text("", "Name", window, cx),
-            theme: theme.clone(),
+impl ThemeEditor {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = &Shared::get(cx).store;
+        let (themes, now) = (store.themes(), store.theme().name);
+        let before = store.custom_themes.iter().map(|t| t.name.clone()).collect();
+        let name = text("", "Name", window, cx);
+        let renames = cx.subscribe(&name, |this, input, e: &InputEvent, cx| {
+            if let InputEvent::Change = e {
+                let name = value(&input, cx);
+                if let Some(theme) = this.own() {
+                    theme.name = name;
+                    cx.notify();
+                }
+            }
+        });
+        let at = themes.iter().position(|t| t.name == now).unwrap_or(0);
+        let mut this = Self {
+            themes,
+            built_in: built_in().len(),
+            at,
+            before,
+            name,
             pickers: Vec::new(),
             changes: Vec::new(),
-            error: None,
+            _renames: renames,
         };
-        form.load(theme, window, cx);
-        form
-    });
-    super::show("Colours", 640., form, |_, _, _| {}, window, cx);
-}
+        this.select(at, window, cx);
+        this
+    }
 
-impl ThemesForm {
-    fn load(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) {
-        let custom = Shared::get(cx).store.custom_themes.iter().any(|t| t.name == theme.name);
-        self.editing = custom.then(|| theme.name.clone());
-        self.name.update(cx, |i, cx| i.set_value(theme.name.clone(), window, cx));
-        self.theme = theme;
-        self.error = None;
+    pub fn theme(&self) -> &Theme {
+        &self.themes[self.at]
+    }
+
+    /// The chosen theme, if it may be changed.
+    fn own(&mut self) -> Option<&mut Theme> {
+        if self.at < self.built_in { None } else { self.themes.get_mut(self.at) }
+    }
+
+    fn select(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.at = at;
         self.pickers.clear();
         self.changes.clear();
-        if custom {
+        if let Some(mut theme) = self.own().cloned() {
+            self.name.update(cx, |i, cx| i.set_value(theme.name.clone(), window, cx));
             for i in 0..NAMES.len() {
-                let value = hsla(*color(&mut self.theme, i));
+                let value = hsla(*color(&mut theme, i));
                 let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(value));
                 self.changes.push(cx.observe(&picker, move |this, picker, cx| {
-                    if let Some(new) = picker.read(cx).displayed_color() {
-                        *color(&mut this.theme, i) = rgb(new);
+                    if let Some(new) = picker.read(cx).displayed_color()
+                        && let Some(theme) = this.own()
+                    {
+                        *color(theme, i) = rgb(new);
                         cx.notify();
                     }
                 }));
@@ -91,182 +115,137 @@ impl ThemesForm {
     }
 
     fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let names: Vec<_> = Shared::get(cx).store.themes().into_iter().map(|t| t.name).collect();
-        let base = &self.theme.name;
-        let name = (1..)
-            .map(|n| if n == 1 { format!("{base} copy") } else { format!("{base} copy {n}") })
-            .find(|n| !names.contains(n))
-            .expect("there is always a free number");
-        let theme = Theme { name, ..self.theme.clone() };
-        let copy = theme.clone();
-        match Shared::change(cx, |store| store.custom_themes.push(copy)) {
-            Ok(()) => self.load(theme, window, cx),
-            Err(e) => self.error = Some(e),
-        }
-        cx.notify();
-    }
-
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(old) = self.editing.clone() else { return };
-        let name = value(&self.name, cx);
-        let taken = Shared::get(cx).store.themes().iter().any(|t| t.name == name && t.name != old);
-        if name.is_empty() || taken {
-            self.error = Some(if taken { "Another theme has this name." } else { "Type a name." }.into());
-            return cx.notify();
-        }
-        self.theme.name = name.clone();
-        let theme = self.theme.clone();
-        let result = Shared::change(cx, |store| {
-            if let Some(t) = store.custom_themes.iter_mut().find(|t| t.name == old) {
-                *t = theme;
-            }
-            // Whatever used the old name keeps this theme.
-            if store.settings.theme == old {
-                store.settings.theme = name.clone();
-            }
-            for s in store.servers.iter_mut().chain(&mut store.settings.server_defaults) {
-                if s.theme.as_ref() == Some(&old) {
-                    s.theme = Some(name.clone());
-                }
-            }
-        });
-        match result {
-            Ok(()) => window.close_dialog(cx),
-            Err(e) => {
-                self.error = Some(e);
-                cx.notify();
-            }
-        }
+        let name = free_name(&self.theme().name, &self.themes);
+        self.themes.push(Theme { name, ..self.theme().clone() });
+        self.select(self.themes.len() - 1, window, cx);
     }
 
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.editing.clone() else { return };
-        let this = cx.entity();
-        super::confirm(
-            format!("Delete {name}?"),
-            "Servers that use it go back to the default colours.",
-            "Delete",
-            window,
-            cx,
-            move |window, cx| {
-                let result = Shared::change(cx, |store| {
-                    store.custom_themes.retain(|t| t.name != name);
-                    if store.settings.theme == name {
-                        store.settings.theme = sshtabs_core::store::DEFAULT_THEME.into();
-                    }
-                    for s in store.servers.iter_mut().chain(&mut store.settings.server_defaults) {
-                        s.theme.take_if(|t| *t == name);
-                    }
-                });
-                this.update(cx, |this, cx| {
-                    this.load(built_in()[0].clone(), window, cx);
-                    this.error = result.err();
-                });
-            },
-        );
+        if self.own().is_some() {
+            self.themes.remove(self.at);
+            self.select(0, window, cx);
+        }
     }
 
-    fn preview(&self) -> impl IntoElement + use<> {
-        let t = &self.theme;
-        let on = |i: usize, text: &'static str| div().text_color(hsla(t.colors[i])).child(text);
-        let line = || div().flex().gap_2();
-        let bold = |i: usize, text: &'static str| {
-            on(if t.bold_is_bright { i + 8 } else { i }, text).font_weight(gpui_kit::FontWeight::BOLD)
-        };
-        let swatches = |from: usize| {
-            div().flex().children((from..from + 8).map(|i| div().w_8().h_4().bg(hsla(t.colors[i]))))
-        };
-        div()
-            .p_3()
-            .rounded_md()
-            .font_family("Consolas")
-            .text_sm()
-            .bg(hsla(t.background))
-            .text_color(hsla(t.foreground))
-            .child(line().child(on(2, "me@web-1")).child(on(4, "~/site")).child("$ ls --color"))
-            .child(
-                line()
-                    .child(bold(4, "images"))
-                    .child(bold(2, "deploy.sh"))
-                    .child(on(6, "current"))
-                    .child(on(1, "backup.tar"))
-                    .child(on(3, "notes"))
-                    .child(on(5, "photo.png")),
-            )
-            .child(
-                line()
-                    .child(div().bg(hsla(t.selection)).child("selected text"))
-                    .child(div().bg(hsla(t.cursor)).w_2().h_5()),
-            )
-            .child(swatches(0))
-            .child(swatches(8))
+    pub fn check(&self) -> Result<(), String> {
+        for (i, t) in self.themes.iter().enumerate() {
+            if t.name.is_empty() {
+                return Err("Type a name for the theme.".into());
+            }
+            if self.themes[..i].iter().any(|o| o.name == t.name) {
+                return Err(format!("Two themes are called {}.", t.name));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn edits(&self) -> ThemeEdits {
+        ThemeEdits {
+            own: self.themes[self.built_in..].to_vec(),
+            before: self.before.clone(),
+            chosen: self.theme().name.clone(),
+        }
+    }
+
+    pub fn choice(this: &Entity<Self>, cx: &App) -> Div {
+        let editor = this.read(cx);
+        let names = editor.themes.iter().map(|t| t.name.clone().into()).collect();
+        let (pick, copy, delete) = (this.clone(), this.clone(), this.clone());
+        row(
+            "Theme",
+            line()
+                .child(dropdown("theme", editor.theme().name.clone(), names, move |i, window, cx| {
+                    pick.update(cx, |this, cx| this.select(i, window, cx));
+                }))
+                .child(Button::new("duplicate").small().outline().label("Duplicate").on_click(move |_, window, cx| {
+                    copy.update(cx, |this, cx| this.duplicate(window, cx));
+                }))
+                .when(editor.at >= editor.built_in, |line| {
+                    line.child(Button::new("delete").small().outline().label("Delete").on_click(move |_, window, cx| {
+                        delete.update(cx, |this, cx| this.delete(window, cx));
+                    }))
+                }),
+        )
+    }
+
+    /// What can be changed about the chosen theme. Nothing for one that came with the app.
+    pub fn details(this: &Entity<Self>, cx: &App) -> Vec<Div> {
+        let editor = this.read(cx);
+        if editor.at < editor.built_in {
+            return vec![row("", hint("Duplicate a theme to change its colours.", cx))];
+        }
+        let bold = this.clone();
+        let pickers = editor.pickers.iter().zip(NAMES).map(|(p, name)| {
+            line().gap_2().text_sm().child(ColorPicker::new(p).small()).child(name)
+        });
+        vec![
+            row("Theme name", Input::new(&editor.name).small()),
+            row("Colours", div().grid().grid_cols(3).gap_2().children(pickers)),
+            row(
+                "",
+                Checkbox::new("bold")
+                    .label("Show bold text in a bright colour")
+                    .checked(editor.theme().bold_is_bright)
+                    .on_click(move |on: &bool, _, cx| {
+                        let on = *on;
+                        bold.update(cx, |this, cx| {
+                            if let Some(theme) = this.own() {
+                                theme.bold_is_bright = on;
+                                cx.notify();
+                            }
+                        });
+                    }),
+            ),
+        ]
     }
 }
 
-impl Render for ThemesForm {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity();
-        let store = &Shared::get(cx).store;
-        let themes = store.themes();
-        let names = themes.iter().map(|t| t.name.clone().into()).collect();
-        let shown = self.editing.clone().unwrap_or_else(|| self.theme.name.clone());
-        let is_default = store.settings.theme == shown;
-        let mut form = column()
-            .child(
-                line()
-                    .child(dropdown("pick-theme", shown.clone(), names, move |i, window, cx| {
-                        let theme = themes[i].clone();
-                        this.update(cx, |this, cx| this.load(theme, window, cx));
-                    }))
-                    .child(Button::new("duplicate").small().outline().label("Duplicate").on_click(
-                        cx.listener(|this, _, window, cx| this.duplicate(window, cx)),
-                    ))
-                    .when(self.editing.is_some(), |line| {
-                        line.child(Button::new("delete").small().outline().label("Delete...").on_click(
-                            cx.listener(|this, _, window, cx| this.delete(window, cx)),
-                        ))
-                    })
-                    .child(div().flex_1())
-                    .child(if is_default {
-                        hint("This is the default", cx).into_any_element()
-                    } else {
-                        Button::new("default")
-                            .small()
-                            .outline()
-                            .label("Make default")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let name = shown.clone();
-                                this.error = Shared::change(cx, |store| store.settings.theme = name).err();
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    }),
-            )
-            .child(self.preview());
-        if self.editing.is_some() {
-            form = form
-                .child(row("Name", Input::new(&self.name).small()))
-                .child(div().grid().grid_cols(4).gap_2().children(self.pickers.iter().zip(NAMES).map(|(p, name)| {
-                    line().gap_2().text_sm().child(ColorPicker::new(p).small()).child(name)
-                })))
-                .child(
-                    Checkbox::new("bold")
-                        .label("Show bold text in a bright colour")
-                        .checked(self.theme.bold_is_bright)
-                        .on_click(cx.listener(|this, on: &bool, _, cx| {
-                            this.theme.bold_is_bright = *on;
-                            cx.notify();
-                        })),
-                );
-        } else {
-            form = form.child(hint("Built-in themes cannot be changed. Duplicate one to make your own.", cx));
-        }
-        let save = Button::new("save").primary().label("Save").on_click(
-            cx.listener(|this, _, window, cx| this.save(window, cx)),
-        );
-        let footer = column()
-            .children(self.error.clone().map(|e| problem(e, cx)))
-            .when(self.editing.is_some(), |footer| footer.child(buttons().child(cancel()).child(save)));
-        super::sheet(form, footer, window)
+/// What to save.
+pub struct ThemeEdits {
+    own: Vec<Theme>,
+    before: Vec<String>,
+    chosen: String,
+}
+
+impl ThemeEdits {
+    pub fn save(mut self, store: &mut Store) {
+        // An import may have added some meanwhile.
+        store.custom_themes.retain(|t| !self.before.contains(&t.name) && self.own.iter().all(|o| o.name != t.name));
+        self.own.append(&mut store.custom_themes);
+        store.custom_themes = self.own;
+        store.settings.theme = self.chosen;
+    }
+}
+
+fn free_name(base: &str, themes: &[Theme]) -> String {
+    (1..)
+        .map(|n| if n == 1 { format!("{base} copy") } else { format!("{base} copy {n}") })
+        .find(|n| themes.iter().all(|t| t.name != *n))
+        .expect("there is always a free number")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_keeps_themes_added_meanwhile() {
+        let named = |name: &str| Theme { name: name.into(), ..built_in()[0].clone() };
+        let dir = std::env::temp_dir().join("sshtabs-no-such-folder");
+        let mut store = Store::open(&dir).unwrap();
+        store.custom_themes = ["Deleted", "Old name", "Imported"].map(named).into();
+        let before = vec!["Deleted".into(), "Old name".into()];
+        ThemeEdits { own: vec![named("New name")], before, chosen: "New name".into() }.save(&mut store);
+        let names: Vec<_> = store.custom_themes.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!((names, store.theme().name.as_str()), (vec!["New name", "Imported"], "New name"));
+    }
+
+    #[test]
+    fn copies_get_a_free_name() {
+        let named = |name: &str| Theme { name: name.into(), ..built_in()[0].clone() };
+        let mut themes = vec![named("A")];
+        assert_eq!(free_name("A", &themes), "A copy");
+        themes.push(named("A copy"));
+        assert_eq!(free_name("A", &themes), "A copy 2");
     }
 }

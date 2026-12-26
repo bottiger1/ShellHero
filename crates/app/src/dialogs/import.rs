@@ -13,8 +13,8 @@ use gpui_kit::{
     div, prelude::*,
 };
 use sshtabs_core::{
-    import::{self, ImportPlan, Places},
-    ssh::known_hosts::{KnownHosts, ssh_dir},
+    import::{self, ImportPlan},
+    ssh::known_hosts::ssh_dir,
 };
 use zeroize::Zeroizing;
 
@@ -57,9 +57,8 @@ impl ImportForm {
             .map(|(path, input)| (path.clone(), Zeroizing::new(input.read(cx).value().to_string())))
             .filter(|(_, p)| !p.is_empty())
             .collect();
-        let places = Places { keys: ssh_dir(), known_hosts: KnownHosts::default_path() };
         let mut problems = Vec::new();
-        let saved = Shared::change(cx, |store| problems = import::apply(plan, store, &passphrases, &places));
+        let saved = Shared::change(cx, |store| problems = import::apply(plan, store, &passphrases, &ssh_dir()));
         problems.extend(saved.err());
         let text = if count == 1 { "Imported 1 server.".into() } else { format!("Imported {count} servers.") };
         self.result = Some((text, problems));

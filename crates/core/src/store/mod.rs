@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 pub use secret::{Secret, SecretError};
 pub use theme::{DEFAULT_THEME, Theme, built_in};
 
-use crate::pacer::Limits;
+use crate::{pacer::Limits, ssh::known_hosts::{HostKey, KnownHosts, OpenSshFile}};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,7 +106,6 @@ pub struct Server {
     pub proxy: Option<Proxy>,
     /// `None` uses the global setting.
     pub post_quantum: Option<PqMode>,
-    pub theme: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -129,7 +128,6 @@ impl Default for Server {
             tunnels: Vec::new(),
             proxy: None,
             post_quantum: None,
-            theme: None,
             extra: Map::new(),
         }
     }
@@ -207,6 +205,20 @@ impl Settings {
             ..self.server_defaults.clone().unwrap_or_default()
         }
     }
+
+    /// Reads `user@host:port` for a connection that is not saved. What was left out comes from
+    /// the defaults, except the password: that must not go to whatever address was typed.
+    pub fn quick_server(&self, text: &str) -> Result<Server, String> {
+        let typed = read_address(text)?;
+        let mut s = Server { host: typed.host, password: None, ..self.new_server() };
+        if let Some(port) = typed.port {
+            s.port = port;
+        }
+        if !typed.user.is_empty() {
+            (s.username, s.fill_username) = (typed.user, true);
+        }
+        Ok(s)
+    }
 }
 
 /// Everything, as it is on disk.
@@ -218,6 +230,8 @@ struct DataFile {
     folders_arranged: bool,
     servers: Vec<Server>,
     themes: Vec<Theme>,
+    /// Missing until they were taken over from OpenSSH.
+    host_keys: Option<Vec<HostKey>>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -245,6 +259,9 @@ pub struct Store {
     pub folders_arranged: bool,
     /// The user's own themes. See [`Store::themes`] for all of them.
     pub custom_themes: Vec<Theme>,
+    /// Which servers were accepted. Connections add to it by themselves.
+    pub known_hosts: KnownHosts,
+    own_host_keys: bool,
     extra: Map<String, Value>,
     saved: Option<String>,
 }
@@ -347,6 +364,8 @@ impl Store {
             if let Some(Value::Bool(on)) = s.extra.remove("fill_login") {
                 (s.fill_username, s.fill_password) = (on, on);
             }
+            // Servers could have their own theme.
+            s.extra.remove("theme");
         }
         Self {
             dir: dir.into(),
@@ -355,6 +374,8 @@ impl Store {
             folders: data.folders,
             folders_arranged: data.folders_arranged,
             custom_themes: data.themes,
+            own_host_keys: data.host_keys.is_some(),
+            known_hosts: KnownHosts::new(data.host_keys.unwrap_or_default()),
             extra: data.extra,
             saved,
         }
@@ -370,6 +391,17 @@ impl Store {
         Ok(())
     }
 
+    /// Copies what OpenSSH knows about the saved servers. Only the first time.
+    pub fn take_over_host_keys(&mut self, from: &OpenSshFile) -> std::io::Result<()> {
+        if !self.own_host_keys {
+            for s in &self.servers {
+                self.known_hosts.take_over(from, &s.host, s.port)?;
+            }
+            self.own_host_keys = true;
+        }
+        Ok(())
+    }
+
     /// Writes the file if anything changed, keeping one previous copy.
     pub fn save(&mut self) -> Result<(), StoreError> {
         let data = DataFile {
@@ -378,6 +410,7 @@ impl Store {
             folders_arranged: self.folders_arranged,
             servers: self.servers.clone(),
             themes: self.custom_themes.clone(),
+            host_keys: Some(self.known_hosts.all()).filter(|all| self.own_host_keys || !all.is_empty()),
             extra: self.extra.clone(),
         };
         let text = serde_json::to_string_pretty(&data).expect("settings always convert to JSON");
@@ -404,16 +437,11 @@ impl Store {
         built_in().into_iter().chain(self.custom_themes.iter().cloned()).collect()
     }
 
-    /// The theme a server uses. Falls back when a theme was deleted.
-    pub fn theme_for(&self, server: &Server) -> Theme {
-        let themes = self.themes();
-        let find = |name: &str| themes.iter().find(|t| t.name == name).cloned();
-        server
-            .theme
-            .as_deref()
-            .and_then(find)
-            .or_else(|| find(&self.settings.theme))
-            .unwrap_or_else(|| themes[0].clone())
+    /// The theme in use. Falls back when it was deleted.
+    pub fn theme(&self) -> Theme {
+        let mut themes = self.themes();
+        let at = themes.iter().position(|t| t.name == self.settings.theme).unwrap_or(0);
+        themes.swap_remove(at)
     }
 
     pub fn server(&self, id: &str) -> Option<&Server> {
@@ -596,7 +624,6 @@ mod tests {
             password: Some(Secret::new("correct horse é").unwrap()),
             key: KeyChoice::Path("C:/keys/id".into()),
             tunnels: vec![Tunnel { listen_port: 8080, ..Default::default() }],
-            theme: Some("Nord".into()),
             ..Default::default()
         }
     }
@@ -666,6 +693,45 @@ mod tests {
     }
 
     #[test]
+    fn quick_connect_uses_the_defaults_for_what_was_not_typed() {
+        let mut settings = Settings::default();
+        let template = Server { port: 2222, username: "admin".into(), fill_username: false, ..sample() };
+        settings.server_defaults = Some(template);
+        let quick = |text| settings.quick_server(text).unwrap();
+        let s = quick("box");
+        assert_eq!((s.host.as_str(), s.port, s.username.as_str(), s.fill_username), ("box", 2222, "admin", false));
+        assert!(s.password.is_none());
+        let s = quick("me@box:22");
+        assert_eq!((s.port, s.username.as_str(), s.fill_username), (22, "me", true));
+        assert!(settings.quick_server("").is_err());
+    }
+
+    #[test]
+    fn host_keys_are_taken_over_once_for_saved_servers() {
+        const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+        let dir = tempfile::tempdir().unwrap();
+        let from = OpenSshFile(dir.path().join("known_hosts"));
+        fs::write(&from.0, format!("a,b {KEY}\ngit.example {KEY}\n")).unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.servers = vec![Server { host: "B".into(), ..Default::default() }];
+        s.save().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.take_over_host_keys(&from).unwrap();
+        s.save().unwrap();
+        let hosts = |s: &Store| s.known_hosts.all().into_iter().map(|k| k.host).collect::<Vec<_>>();
+        let mut s = Store::open(dir.path()).unwrap();
+        assert_eq!(hosts(&s), ["b"]);
+        assert_eq!(s.known_hosts.all()[0].key, KEY);
+
+        // Removed here means removed, whatever OpenSSH's file says.
+        s.known_hosts.retain(|_| false);
+        s.save().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.take_over_host_keys(&from).unwrap();
+        assert!(hosts(&s).is_empty());
+    }
+
+    #[test]
     fn folders_can_be_arranged() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path()).unwrap();
@@ -721,6 +787,16 @@ mod tests {
     }
 
     #[test]
+    fn themes_of_single_servers_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(FILE), r#"{"servers":[{"host":"a","theme":"Nord"}]}"#).unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        s.settings.font_size = 14.;
+        s.save().unwrap();
+        assert!(!fs::read_to_string(dir.path().join(FILE)).unwrap().contains("Nord"));
+    }
+
+    #[test]
     fn the_old_switch_for_both_still_counts() {
         let dir = tempfile::tempdir().unwrap();
         let text = r#"{"servers":[{"host":"a","fill_login":false},{"host":"b","fill_login":true}],
@@ -742,12 +818,13 @@ mod tests {
         let mut s = Store::open(dir.path()).unwrap();
         s.servers.push(sample());
         s.settings.font_size = 13.5;
+        s.settings.theme = "Mine".into();
         s.custom_themes.push(Theme { name: "Mine".into(), ..built_in()[0].clone() });
         s.save().unwrap();
         let t = Store::open(dir.path()).unwrap();
         assert_eq!((&s.servers, &s.settings, &s.custom_themes), (&t.servers, &t.settings, &t.custom_themes));
         assert_eq!(*t.servers[0].password.as_ref().unwrap().reveal().unwrap(), "correct horse é");
-        assert_eq!(t.theme_for(&t.servers[0]).name, "Nord");
+        assert_eq!(t.theme().name, "Mine");
     }
 
     #[test]
@@ -842,8 +919,8 @@ mod tests {
     #[test]
     fn deleted_theme_falls_back() {
         let dir = tempfile::tempdir().unwrap();
-        let s = Store::open(dir.path()).unwrap();
-        let server = Server { theme: Some("Gone".into()), ..Default::default() };
-        assert_eq!(s.theme_for(&server).name, DEFAULT_THEME);
+        let mut s = Store::open(dir.path()).unwrap();
+        s.settings.theme = "Gone".into();
+        assert_eq!(s.theme().name, DEFAULT_THEME);
     }
 }

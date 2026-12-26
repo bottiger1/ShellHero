@@ -15,7 +15,6 @@ use zeroize::Zeroizing;
 
 use crate::{
     keys::{self, KeyError},
-    ssh::known_hosts::KnownHosts,
     store::{DEFAULT_THEME, KeyChoice, Proxy, Secret, Server, Settings, Store, Theme, Tunnel, TunnelKind, built_in},
     term::Rgb,
 };
@@ -263,7 +262,6 @@ pub struct Candidate {
     pub exists: bool,
     /// What will be missing afterwards.
     pub notes: Vec<String>,
-    theme: Theme,
 }
 
 #[derive(Clone, Debug)]
@@ -442,7 +440,6 @@ fn candidate(name: &str, s: &Resolved, defaults: &Resolved, store: &Store) -> Ca
         import_password,
         exists,
         notes,
-        theme: theme(s),
     }
 }
 
@@ -502,12 +499,6 @@ fn host_key(name: &str, value: &str) -> Option<(String, u16, PublicKey)> {
     Some((host.trim_matches(['[', ']']).into(), port.parse().ok()?, key))
 }
 
-/// Where imported keys and trusted servers go.
-pub struct Places {
-    pub keys: PathBuf,
-    pub known_hosts: KnownHosts,
-}
-
 /// Converts a key once, or finds the copy an earlier import made.
 fn convert(path: &Path, passphrase: Option<&str>, dir: &Path) -> Result<PathBuf, KeyError> {
     if !keys::is_ppk(path) {
@@ -553,7 +544,7 @@ pub fn apply(
     plan: ImportPlan,
     store: &mut Store,
     passphrases: &HashMap<PathBuf, Zeroizing<String>>,
-    places: &Places,
+    keys_dir: &Path,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let chosen: Vec<Candidate> = plan.servers.into_iter().filter(|c| c.import).collect();
@@ -565,7 +556,7 @@ pub fn apply(
     let mut key = |path: &Path| {
         let result = converted.entry(path.into()).or_insert_with(|| {
             let passphrase = passphrases.get(path).map(|p| p.as_str());
-            convert(path, passphrase, &places.keys)
+            convert(path, passphrase, keys_dir)
                 .map_err(|e| problems.push(format!("The key {} was not imported: {e}.", path.display())))
                 .ok()
         });
@@ -600,8 +591,6 @@ pub fn apply(
             KeyChoice::Path(path) => KeyChoice::Path(key(&path).unwrap_or(path)),
             other => other,
         };
-        let theme = adopt(&c.theme, &format!("From putty-nd: {}", c.server.name), store);
-        c.server.theme = (theme != store.settings.theme).then_some(theme);
         if c.import_password {
             c.server.password = c.password;
         }
@@ -619,18 +608,10 @@ pub fn apply(
         if keys.is_empty() {
             continue;
         }
-        let known = &places.known_hosts;
-        let result = known.is_listed(&s.host, s.port).and_then(|listed| {
-            if !listed {
-                for (_, _, key) in keys {
-                    known.add(&s.host, s.port, key)?;
-                }
+        if !store.known_hosts.is_listed(&s.host, s.port) {
+            for (_, _, key) in keys {
+                store.known_hosts.add(&s.host, s.port, key);
             }
-            Ok(())
-        });
-        if let Err(e) = result {
-            problems.push(format!("Trusted server keys were not imported: {e}."));
-            break;
         }
         places_done.push(place);
     }

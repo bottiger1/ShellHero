@@ -3,10 +3,12 @@
 mod auth;
 mod kex;
 pub mod known_hosts;
+mod link;
 mod socks;
 mod tunnel;
 
 use std::{
+    os::windows::io::AsSocket as _,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -31,6 +33,7 @@ use zeroize::Zeroizing;
 use crate::store::{KeyChoice, PqMode, Proxy, Secret, Server, Settings, Tunnel};
 use known_hosts::{KnownHosts, Verdict};
 pub use kex::{Advice, advice, is_post_quantum, methods};
+pub use link::Link;
 pub use tunnel::{TunnelState, TunnelStatus};
 
 /// Messages that only say it ended. A better reason replaces them when there is one.
@@ -65,7 +68,7 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn new(server: &Server, settings: &Settings) -> Self {
+    pub fn new(server: &Server, settings: &Settings, known_hosts: &KnownHosts) -> Self {
         let user = if server.fill_username { server.username.trim().into() } else { String::new() };
         let password = server.password.clone().filter(|_| server.fill_password);
         let (key, passphrase) = match &server.key {
@@ -90,7 +93,7 @@ impl Options {
                 .then(|| Duration::from_secs(settings.keepalive_seconds.into())),
             nagle: settings.nagle,
             tunnels: server.tunnels.clone(),
-            known_hosts: KnownHosts::default_path(),
+            known_hosts: known_hosts.clone(),
             cols: 80,
             rows: 24,
             #[cfg(test)]
@@ -238,6 +241,8 @@ pub enum Event {
     Ask(Question),
     Connected(Connected),
     Tunnels(Vec<TunnelStatus>),
+    /// Sent when it changes.
+    Link(Link),
     /// Always the last event.
     Closed(End),
 }
@@ -316,12 +321,12 @@ impl Client {
     async fn verify(&self, key: &russh::keys::PublicKey) -> Result<(), End> {
         let named = known_hosts::host_name(&self.host, self.port);
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let verdict = self.known_hosts.check(&self.host, self.port, key).map_err(|e| {
-            End::error(format!("Cannot check the server's identity: {} could not be read ({e}).", self.known_hosts.0.display()))
-        })?;
-        match verdict {
-            Verdict::Known => Ok(()),
-            Verdict::Revoked => Err(End::error("This server's key is marked as revoked in known_hosts. Not connecting.")),
+        match self.known_hosts.check(&self.host, self.port, key) {
+            Verdict::Known => {
+                self.known_hosts.used(&self.host, self.port, key);
+                Ok(())
+            }
+            Verdict::Revoked => Err(End::error("This server's key is marked as revoked. Not connecting.")),
             Verdict::Changed(old) => Err(End {
                 kind: EndKind::HostKeyChanged {
                     host: self.host.clone(),
@@ -346,9 +351,8 @@ impl Client {
                 if !answer {
                     return Err(End::cancelled());
                 }
-                if let Err(e) = self.known_hosts.add(&self.host, self.port, key) {
-                    self.events.notice(format!("The server's key could not be remembered: {e}.")).await;
-                }
+                self.known_hosts.add(&self.host, self.port, key);
+                self.known_hosts.used(&self.host, self.port, key);
                 Ok(())
             }
         }
@@ -552,7 +556,7 @@ async fn session(
     // Dropped with this function, which ends everything belonging to the connection.
     let mut background = JoinSet::new();
 
-    let known = options.known_hosts.algorithms(&options.host, options.port).unwrap_or_default();
+    let known = options.known_hosts.algorithms(&options.host, options.port);
     let preferred = kex::preferred(options.post_quantum, &known, &options.rejected).map_err(|what| {
         End::error(format!("Settings reject every {what} method that could be used for this server. Allow one to connect."))
     })?;
@@ -570,6 +574,10 @@ async fn session(
 
     let socket = open_socket(&options).await?;
     let _ = socket.set_nodelay(!options.nagle);
+    // A second handle to the same connection. Both are closed when this function ends.
+    let measured = socket.as_socket().try_clone_to_owned().ok();
+    let proxied = options.proxy.as_ref().is_some_and(|p| !p.host.trim().is_empty());
+    let server = socket.peer_addr().ok().filter(|_| !proxied);
     // The connection goes through a small pipe so that losing it is noticed even while
     // russh is waiting for an answer about the server's key.
     let (pipe, inner) = tokio::io::duplex(256 * 1024);
@@ -708,6 +716,9 @@ async fn session(
     });
 
     let handle = Arc::new(handle);
+    if let Some(socket) = measured {
+        background.spawn(link::watch(socket, server, handle.clone(), events.clone()));
+    }
     let mut tunnels = tunnel::Tunnels::new(handle.clone(), remotes, notes, options.tunnels.clone());
     let mut to_start = tunnels.auto_start();
     to_start.reverse();

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString, assets::Assets};
 
-gpui_kit::assets::icon_assets!(Extra, [Cable, KeyRound, Lock, Server, ShieldCheck]);
+gpui_kit::assets::icon_assets!(Extra, [Cable, FingerprintPattern, KeyRound, Lock, Server, ShieldCheck, Trash, Zap]);
 
 pub struct Icons;
 

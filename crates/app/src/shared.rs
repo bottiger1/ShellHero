@@ -1,7 +1,7 @@
 //! What every part of the window shares: saved data, settings and the network runtime.
 
 use gpui_kit::{App, BorrowAppContext as _, ClipboardItem, Global, SharedString};
-use sshtabs_core::store::{Server, Settings, Store, Theme};
+use sshtabs_core::store::{Settings, Store};
 use tokio::runtime::Handle;
 
 pub struct Shared {
@@ -57,12 +57,6 @@ pub fn amount(done: &str, text: &str) -> String {
         (0 | 1, n) => format!("{done} {n} characters"),
         (n, _) => format!("{done} {n} lines"),
     }
-}
-
-/// The theme a server uses, falling back to the global one.
-pub fn theme_for(cx: &App, server: &Server) -> Theme {
-    let store = &Shared::get(cx).store;
-    store.theme_for(store.server(&server.id).unwrap_or(server))
 }
 
 #[cfg(test)]

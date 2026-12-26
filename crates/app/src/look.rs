@@ -98,7 +98,7 @@ fn config(theme: &Theme) -> ThemeConfig {
 }
 
 fn default_theme(cx: &App) -> Theme {
-    Shared::get(cx).store.theme_for(&Default::default())
+    Shared::get(cx).store.theme()
 }
 
 fn apply(theme: &Theme, window: &mut Window, cx: &mut App) {
