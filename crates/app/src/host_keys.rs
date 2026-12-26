@@ -114,13 +114,25 @@ pub struct HostKeys {
 }
 
 impl HostKeys {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = dialogs::text("", "Search", window, cx);
+    fn search_field(text: &str, window: &mut Window, cx: &mut Context<Self>) -> (Entity<InputState>, Subscription) {
+        let search = dialogs::text(text, "Search", window, cx);
         let typed = cx.subscribe(&search, |_, _, e: &InputEvent, cx| {
             if let InputEvent::Change = e {
                 cx.notify();
             }
         });
+        (search, typed)
+    }
+
+    /// Goes on in another window. Text fields belong to the window they were made in.
+    pub fn move_to(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.search.read(cx).value();
+        (self.search, self._typed) = Self::search_field(&text, window, cx);
+        cx.notify();
+    }
+
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (search, typed) = Self::search_field("", window, cx);
         let mut this = Self {
             rows: Vec::new(),
             selected: HashSet::new(),

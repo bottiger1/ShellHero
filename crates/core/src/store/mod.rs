@@ -179,6 +179,7 @@ pub enum TabKind {
     #[default]
     Terminal,
     Files,
+    Servers,
     Tunnels,
     Keys,
     HostKeys,
@@ -194,6 +195,8 @@ pub struct SavedTab {
     pub name: Option<String>,
     pub folder: Option<String>,
     pub active: bool,
+    /// It has no close button.
+    pub locked: bool,
 }
 
 /// How the files of a server are listed.

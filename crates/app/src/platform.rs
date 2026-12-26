@@ -1,6 +1,8 @@
 //! Small Windows calls GPUI has no equivalent for.
 
-use gpui_kit::Window;
+use std::future::Future;
+
+use gpui_kit::{Pixels, Point, Window};
 use sshtabs_core::{APP_NAME, term::Rgb};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
@@ -11,7 +13,7 @@ use windows::{
         },
         System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
         UI::WindowsAndMessaging::{
-            IDYES, IsIconic, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
+            IDYES, IsIconic, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
         },
     },
     core::HSTRING,
@@ -26,6 +28,18 @@ fn handle(window: &Window) -> Option<HWND> {
 
 pub fn is_minimized(window: &Window) -> bool {
     handle(window).is_some_and(|h| unsafe { IsIconic(h) }.as_bool())
+}
+
+/// Puts the window's corner at this place on the screen. GPUI hears of the move at once, so it has
+/// to happen while it is not in the middle of something.
+pub fn move_window(window: &Window, to: Point<Pixels>) -> impl Future<Output = ()> + use<> {
+    let (handle, scale) = (handle(window), window.scale_factor());
+    async move {
+        let Some(handle) = handle else { return };
+        let (x, y) = ((f32::from(to.x) * scale) as i32, (f32::from(to.y) * scale) as i32);
+        // SAFETY: a window that is gone is only an error.
+        let _ = unsafe { SetWindowPos(handle, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
 }
 
 /// Windows 10 only knows light and dark, and ignores the colours.
