@@ -765,15 +765,33 @@ async fn a_file_that_became_a_link_is_not_followed() {
         }
         let change = Change { mask: 0o777, bits: 0o750, scope: Scope::All, run_files: true };
         w.ask(Ask::Permissions { paths: vec![path("/d")], change });
-        loop {
-            match w.next().await {
-                Told::Changed(_) => break,
-                Told::Jobs(jobs) if jobs.iter().any(|j| matches!(j.state, State::Failed(_))) => break,
-                _ => {}
-            }
-        }
+        let state = w.settled().await[0].state.clone();
+        assert!(matches!(&state, State::Failed(why) if why.contains("replaced")), "{state:?}");
         let mode = |path: &str| modes.lock().unwrap().get(path).copied();
         assert_eq!(["/d", "/d/b", "/other"].map(mode), [Some(0o750), Some(0o750), None], "{lsetstat:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_became_a_link_is_not_entered() {
+    for lsetstat in [None, Some(true), Some(false)] {
+        let mut modes = Arc::default();
+        let mut w = Window::open(|f| {
+            // The folder is chosen by way of a link, which is fine.
+            f.links = vec![("/way", "/top")];
+            (f.lsetstat, f.swap) = (lsetstat, Some(("/top/d/sub", "/other")));
+            modes = f.modes.clone();
+        })
+        .await;
+        for name in ["top/d/sub/x", "top/d/b", "other/x"] {
+            make(&w.there, name, b"");
+        }
+        let change = Change { mask: 0o777, bits: 0o750, scope: Scope::All, run_files: true };
+        w.ask(Ask::Permissions { paths: vec![path("/way/d")], change });
+        let state = w.settled().await[0].state.clone();
+        let mode = |path: &str| modes.lock().unwrap().get(path).copied();
+        assert_eq!(["/top/d", "/top/d/b", "/other", "/other/x"].map(mode), [Some(0o750), Some(0o750), None, None], "{lsetstat:?}");
+        assert!(matches!(&state, State::Failed(why) if why.contains("replaced")), "{state:?}");
     }
 }
 

@@ -581,9 +581,27 @@ impl Room {
 }
 
 impl Server {
-    /// Changes the permissions of a file or folder, not of what a link leads to. Someone else
-    /// could have put a link there since the folder was read.
+    /// The path without links on the way to the last part.
+    async fn place(&self, path: &RemotePath) -> Result<RemotePath, Error> {
+        let bytes = path.as_bytes();
+        let (folder, name) = match bytes.iter().rposition(|b| *b == b'/') {
+            Some(at) => (&bytes[..at.max(1)], &bytes[at + 1..]),
+            None => (&b"."[..], bytes),
+        };
+        Ok(self.canonicalize(RemotePath::from(folder)).await?.join(SftpString::from(name)))
+    }
+
+    /// Fails when there is a link anywhere in what was a path without them. Someone else could
+    /// have put one there since the folder was read.
+    async fn still_there(&self, path: &RemotePath) -> Result<(), Error> {
+        if self.canonicalize(path.clone()).await? == *path { Ok(()) } else { Err(Error::Limited(REPLACED.into())) }
+    }
+
+    /// Changes the permissions of a file or folder, not of what a link leads to. A path is all the
+    /// server can be given, so a link made right after the check could still be followed: on the
+    /// way to it, or without "lsetstat" also in its place.
     async fn set_mode(&self, path: RemotePath, mode: u32) -> Result<(), Error> {
+        self.still_there(&path).await?;
         if self.lsetstat {
             let name = path.as_bytes();
             let mut data = (name.len() as u32).to_be_bytes().to_vec();
@@ -603,10 +621,8 @@ impl Server {
                 Packet::Status(s) => return Err(s.into()),
                 _ => return Err(Error::UnexpectedPacket),
             }
-        }
-        // This follows links, so a link made right between these two would still be followed.
-        if self.symlink_metadata(path.clone()).await?.is_symlink() {
-            return Ok(());
+            // It may have failed because of a link.
+            self.still_there(&path).await?;
         }
         self.set_metadata(path, FileAttributes { permissions: Some(mode), ..FileAttributes::empty() }).await
     }
@@ -1450,6 +1466,7 @@ const TOO_MANY: &str = "There are too many files.";
 const LONGEST_PATH: usize = 32 * 1024;
 
 const TOO_LONG: &str = "The path is too long.";
+const REPLACED: &str = "It was replaced by something else meanwhile.";
 
 /// Removes an unfinished file, also when the program gives up in the middle.
 struct Part(Option<PathBuf>);
@@ -1579,7 +1596,7 @@ impl Copy {
         let mut refused = (0, String::new());
         // Without a connection there is no point in going on.
         let mut check = |(name, result): (String, Result<(), Error>)| match result {
-            Err(e @ Error::Status(_)) => {
+            Err(e) if matches!(&e, Error::Status(_)) || matches!(&e, Error::Limited(why) if why == REPLACED) => {
                 refused.0 += 1;
                 if refused.1.is_empty() {
                     refused.1 = format!("{name}: {}", say(&e));
@@ -1597,8 +1614,12 @@ impl Copy {
         let look = async {
             let mut found = Vec::new();
             for path in paths {
-                match self.sftp.symlink_metadata(path.clone()).await {
-                    Ok(m) => found.push((path, m)),
+                let look = async {
+                    let place = self.sftp.place(&path).await?;
+                    Ok((place.clone(), self.sftp.symlink_metadata(place).await?))
+                };
+                match look.await {
+                    Ok(one) => found.push(one),
                     Err(e) => check((name_of(&path), Err(e)))?,
                 }
             }
@@ -1634,7 +1655,12 @@ impl Copy {
                 }
                 inside = true;
                 let Some(folder) = folders.pop_front() else { break Ok(()) };
-                found = match read(&self.sftp, &folder, &mut room).await {
+                let inside = async {
+                    let found = read(&self.sftp, &folder, &mut room).await?;
+                    self.sftp.still_there(&folder).await?;
+                    Ok(found)
+                };
+                found = match inside.await {
                     Ok(found) => found,
                     Err(e) => {
                         check((name_of(&folder), Err(e)))?;
