@@ -12,8 +12,14 @@ use sshtabs_core::{
 };
 
 /// All but the name, which is always there.
-pub const COLUMNS: [FileColumn; 5] =
-    [FileColumn::Extension, FileColumn::Size, FileColumn::Permissions, FileColumn::Owner, FileColumn::Modified];
+pub const COLUMNS: [FileColumn; 6] = [
+    FileColumn::Extension,
+    FileColumn::Size,
+    FileColumn::Permissions,
+    FileColumn::Owner,
+    FileColumn::Modified,
+    FileColumn::Created,
+];
 
 pub const GAP: f32 = 12.;
 pub const NARROWEST: f32 = 50.;
@@ -27,6 +33,7 @@ pub fn label(column: FileColumn) -> &'static str {
         FileColumn::Permissions => "Permissions",
         FileColumn::Owner => "Owner",
         FileColumn::Modified => "Modified",
+        FileColumn::Created => "Created",
     }
 }
 
@@ -36,7 +43,7 @@ pub fn width(column: FileColumn, list: &FileList) -> f32 {
         FileColumn::Permissions => 110.,
         FileColumn::Owner => 130.,
         // Room for the scrollbar too.
-        FileColumn::Modified => 150.,
+        FileColumn::Modified | FileColumn::Created => 150.,
     };
     list.widths.get(&column).map_or(usual, |w| w.clamp(NARROWEST, 2000.))
 }
@@ -47,7 +54,7 @@ pub fn fit(list: &FileList, room: f32) -> (Vec<(FileColumn, f32)>, f32) {
     let mut shown: Vec<_> = COLUMNS.into_iter().filter(|c| !list.hidden.contains(c)).map(|c| (c, width(c, list))).collect();
     let spare = |shown: &[(FileColumn, f32)]| room - NAME - shown.iter().map(|(_, w)| w + GAP).sum::<f32>();
     use FileColumn::*;
-    for least in [Owner, Permissions, Extension, Modified, Size] {
+    for least in [Owner, Permissions, Created, Extension, Modified, Size] {
         if spare(&shown) >= 0. {
             break;
         }
@@ -83,6 +90,7 @@ pub fn sort(entries: &mut [Entry], by: FileColumn, descending: bool) {
             FileColumn::Permissions => a.permissions.cmp(&b.permissions),
             FileColumn::Owner => compare(&a.owner, &b.owner),
             FileColumn::Modified => a.modified.cmp(&b.modified),
+            FileColumn::Created => a.created.cmp(&b.created),
         };
         // The size of a folder is not shown.
         let order = if by == FileColumn::Size && a.kind == Kind::Folder { Ordering::Equal } else { order };
@@ -102,6 +110,16 @@ pub fn steps(path: &RemotePath) -> Vec<(String, RemotePath)> {
         start = end + 1;
     }
     steps
+}
+
+/// Such as "3m 20s left".
+pub fn left(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s left"),
+        60..3600 => format!("{}m {}s left", seconds / 60, seconds % 60),
+        3600..86400 => format!("{}h {}m left", seconds / 3600, seconds / 60 % 60),
+        _ => format!("{}d {}h left", seconds / 86400, seconds / 3600 % 24),
+    }
 }
 
 /// Such as "2h".
@@ -180,6 +198,7 @@ mod tests {
             broken: false,
             size,
             modified: None,
+            created: None,
             permissions: String::new(),
             owner: String::new(),
         }
@@ -224,7 +243,7 @@ mod tests {
     fn a_narrow_window_leaves_columns_out() {
         let list = FileList::default();
         let names = |room| fit(&list, room).0.into_iter().map(|(c, _)| label(c)).collect::<Vec<_>>();
-        assert_eq!(names(1000.), ["Size", "Permissions", "Owner", "Modified"]);
+        assert_eq!(names(1000.), ["Size", "Permissions", "Owner", "Modified", "Created"]);
         assert_eq!(names(450.), ["Size", "Modified"]);
         assert_eq!(names(100.), [""; 0]);
         let list = FileList { hidden: vec![FileColumn::Size], widths: [(FileColumn::Owner, 1.)].into(), ..list };

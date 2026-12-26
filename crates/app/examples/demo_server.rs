@@ -33,6 +33,7 @@ struct Peer {
     files: Arc<PathBuf>,
     /// The latest session, until it is known what it is for.
     opened: Option<Channel<Msg>>,
+    script: Option<(ChannelId, String)>,
 }
 
 impl server::Handler for Peer {
@@ -61,6 +62,7 @@ impl server::Handler for Peer {
             links: vec![("/current", "/site"), ("/broken", "/nowhere")],
             // Slow enough to see the progress.
             slow: Duration::from_millis(15),
+            slow_delete: Duration::from_millis(60),
             posix_rename: true,
             ..Default::default()
         };
@@ -112,6 +114,25 @@ impl server::Handler for Peer {
         session.channel_success(channel)
     }
 
+    async fn exec_request(&mut self, channel: ChannelId, command: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+        if command != b"sh" {
+            return session.channel_failure(channel);
+        }
+        self.opened = None;
+        self.script = Some((channel, String::new()));
+        session.channel_success(channel)
+    }
+
+    async fn channel_eof(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+        if let Some((_, script)) = self.script.take_if(|(c, _)| *c == channel) {
+            let text = file_server::times(&self.files, &script);
+            session.exit_status_request(channel, if text.is_some() { 0 } else { 3 })?;
+            session.data(channel, text.unwrap_or_default().into_bytes())?;
+            session.close(channel)?;
+        }
+        Ok(())
+    }
+
     async fn window_change_request(
         &mut self,
         channel: ChannelId,
@@ -129,6 +150,9 @@ impl server::Handler for Peer {
     }
 
     async fn data(&mut self, channel: ChannelId, data: &[u8], _: &mut Session) -> Result<(), Self::Error> {
+        if let Some((_, script)) = self.script.as_mut().filter(|(c, _)| *c == channel) {
+            script.push_str(&String::from_utf8_lossy(data));
+        }
         if let Some(shell) = self.shells.get_mut(&channel) {
             let _ = shell.input.write_all(data);
         }
@@ -172,7 +196,7 @@ async fn serve(password: Arc<str>, files: Arc<PathBuf>, classical: bool) -> u16 
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let size = PtySize { cols: 80, rows: 24, pixel_width: 0, pixel_height: 0 };
-            let peer = Peer { password: password.clone(), size, shells: HashMap::new(), files: files.clone(), opened: None };
+            let peer = Peer { password: password.clone(), size, shells: HashMap::new(), files: files.clone(), opened: None, script: None };
             let config = config.clone();
             tokio::spawn(async move {
                 if let Ok(session) = server::run_stream(config, socket, peer).await {

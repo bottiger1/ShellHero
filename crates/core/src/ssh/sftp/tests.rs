@@ -83,6 +83,16 @@ impl Window {
         }
     }
 
+    async fn until(&mut self, good: impl Fn(&[Job]) -> bool) -> Vec<Job> {
+        loop {
+            if let Told::Jobs(jobs) = self.next().await
+                && good(&jobs)
+            {
+                return jobs;
+            }
+        }
+    }
+
     async fn upload(&mut self, names: &[&str], to: &str) -> Vec<Job> {
         self.ask(Ask::Upload { from: names.iter().map(|n| self.here.path().join(n)).collect(), to: path(to) });
         self.settled().await
@@ -375,7 +385,7 @@ async fn openssh_agrees() {
         id,
         replace,
         asked,
-        progress: Progress { done: Arc::default(), total: Arc::default(), stop: stopped.clone() },
+        progress: Progress::new(stopped.clone()),
     };
     let to = root.join("d");
     let clash = copy(1, None, Places::new()).upload(here.path().join("d"), to.clone()).await;
@@ -386,13 +396,13 @@ async fn openssh_agrees() {
     assert_eq!(get(&there, "d/deep/small"), b"new");
     copy(3, None, Places::new()).download(to.clone(), here.path().join("back")).await.unwrap();
     assert!(get(&here, "back/big") == big);
-    let listing = list(&sftp, to.clone()).await.unwrap();
+    let listing = list(&sftp, to.clone(), Arc::default()).await.unwrap();
     assert_eq!(listing.entries.len(), 2);
     assert!(listing.entries.iter().any(|e| e.name == "big" && e.size == 2_000_000 && e.kind == Kind::File));
     assert!(listing.entries.iter().all(|e| e.permissions.len() == 10 && !e.owner.is_empty()), "{listing:?}");
     let renamed = root.join("e");
     assert!(matches!(answer(&sftp, Ask::Rename { from: to.clone(), to: renamed.clone() }).await, Told::Changed(Ok(()))));
-    delete(&sftp, renamed).await.unwrap();
+    copy(4, None, Places::new()).delete(vec![renamed]).await.unwrap();
     assert_eq!(all(&there), [""; 0]);
     let _ = (first.kill().await, second.kill().await);
 }
@@ -430,7 +440,9 @@ async fn a_folder_that_never_ends_is_given_up() {
     let mut w = Window::open(|f| (f.odd, f.endless) = (vec![b"a" as &[u8], b"b"], true)).await;
     assert_eq!(w.list("/odd").await.unwrap_err(), "/odd: There are too many files.");
     assert_eq!(w.download(&["/odd"]).await[0].state, State::Failed("There are too many files.".into()));
-    assert_eq!(w.changed(Ask::Delete(vec![path("/odd")])).await.unwrap_err(), "odd: There are too many files.");
+    w.ask(Ask::Delete(vec![path("/odd")]));
+    let why = State::Failed("odd: There are too many files.".into());
+    w.until(|jobs| jobs.iter().any(|j| j.task == Task::Delete && j.state == why)).await;
     // Everything else still works.
     make(&w.there, "x", b"x");
     assert_eq!(w.list("/").await.unwrap().entries.len(), 1);
@@ -542,11 +554,124 @@ fn long_paths_count_in_full() {
     let entry = || russh_sftp::protocol::File { filename: path("a"), longname: String::new(), attrs: Metadata::empty() };
     let name = Name { id: 0, files: vec![entry()] };
     let folder = |n: usize| path(&"x".repeat(n));
-    let mut room = Room { entries: 100, bytes: 100_000 };
+    let mut room = Room { entries: 100, bytes: 100_000, ..Room::new() };
     assert!(room.take(&folder(20_000), &name).is_ok());
     assert!(room.bytes <= 20_000);
     assert!(room.take(&folder(20_000), &name).is_err());
     let mut room = Room::new();
     assert!(room.take(&folder(LONGEST_PATH - 2), &name).is_ok());
     assert_eq!(say(&room.take(&folder(LONGEST_PATH), &name).unwrap_err()), TOO_LONG);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shell_tells_when_files_were_made() {
+    let mut w = Window::open(|_| {}).await;
+    make(&w.there, "it's/a b.txt", b"1");
+    let mut listing = w.list("/it's").await.unwrap();
+    assert_eq!(listing.entries[0].created, None);
+    w.ask(Ask::Created(path("/it's")));
+    let Told::Created { path: of, times } = w.next().await else { panic!("no times") };
+    assert_eq!(of, path("/it's"));
+    listing.add_times(times);
+    assert_eq!(listing.entries[0].created, listing.entries[0].modified);
+    // A server without a shell is only asked once, and everything else works.
+    let mut w = Window::open(|f| f.no_shell = true).await;
+    make(&w.there, "x", b"1");
+    w.ask(Ask::Created(path("/")));
+    w.ask(Ask::Created(path("/")));
+    assert_eq!(w.list("/").await.unwrap().entries.len(), 1);
+}
+
+#[test]
+fn times_are_only_taken_when_they_fit() {
+    let entry = |name: &str, modified| Entry {
+        path: path("/").join(name),
+        name: name.into(),
+        kind: Kind::File,
+        link: false,
+        broken: false,
+        size: 0,
+        modified: Some(modified),
+        created: None,
+        permissions: String::new(),
+        owner: String::new(),
+    };
+    let list = || Listing { path: path("/"), entries: vec![entry("a", 10), entry("b c", 20), entry("d", 30)], read: Instant::now() };
+    let made = |l: &Listing| l.entries.iter().map(|e| e.created).collect::<Vec<_>>();
+    let mut good = list();
+    good.add_times(read_times(b"Last login: today\n5 1 .\n7 10 ./a\n8 21 ./b c\n0 30 ./d\n- 1 ./e\n"));
+    assert_eq!(made(&good), [Some(7), Some(8), None]);
+    // Another folder with the same names.
+    let mut other = list();
+    other.add_times(read_times(b"7 1 ./a\n8 2 ./b c\n9 30 ./d\n"));
+    assert_eq!(made(&other), [None; 3]);
+    other.keep_times(&good);
+    assert_eq!(made(&other), [Some(7), Some(8), None]);
+}
+
+#[test]
+fn the_time_left_follows_the_last_seconds() {
+    let (start, mut meter) = (Instant::now(), Meter::default());
+    let mut at = |ms, done| meter.pace(start + Duration::from_millis(ms), done, 10_000);
+    assert_eq!(at(0, 1_000), Pace::default());
+    // Too early to tell.
+    assert_eq!(at(500, 2_000), Pace::default());
+    assert_eq!(at(2_000, 3_000), Pace { speed: 1_000, left: Some(7) });
+    // Slower since.
+    assert_eq!(at(6_000, 3_400), Pace { speed: 100, left: Some(66) });
+    assert_eq!(at(12_000, 3_400), Pace::default());
+    assert_eq!(at(14_000, 3_500), Pace { speed: 50, left: Some(130) });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_copy_waits_and_nothing_waits_for_it() {
+    let mut w = Window::open(|f| f.slow = Duration::from_millis(20)).await;
+    make(&w.here, "big", &vec![1; 6_000_000]);
+    make(&w.here, "small", b"1");
+    make(&w.there, "old/deep/file", b"1");
+    w.ask(Ask::Upload { from: vec![w.here.path().join("big")], to: path("/") });
+    let id = w.until(|jobs| jobs[0].done > 0).await[0].id;
+    w.ask(Ask::Pause { id, pause: true });
+    w.until(|jobs| jobs[0].paused).await;
+    w.ask(Ask::Upload { from: vec![w.here.path().join("small")], to: path("/") });
+    let jobs = w.until(|jobs| jobs.len() == 2 && jobs[1].state == DONE).await;
+    assert_eq!((jobs[0].state.clone(), jobs[0].done < 6_000_000), (State::Running, true));
+    w.changed(Ask::Delete(vec![path("/old"), path("/small")])).await.unwrap();
+    assert!(!w.there.path().join("old").exists() && !w.there.path().join("small").exists());
+    w.ask(Ask::Pause { id, pause: false });
+    w.until(|jobs| jobs[0].state == DONE).await;
+    assert_eq!(get(&w.there, "big").len(), 6_000_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_keeps_to_its_limit() {
+    let mut w = Window::open(|_| {}).await;
+    make(&w.here, "first", &vec![1; 8_000_000]);
+    make(&w.here, "file", &vec![1; 300_000]);
+    // The limit is there before the second one starts.
+    w.ask(Ask::Upload { from: ["first", "file"].map(|n| w.here.path().join(n)).into(), to: path("/") });
+    let id = w.until(|jobs| jobs.len() == 2).await[1].id;
+    w.ask(Ask::Limit { id, limit: 200_000 });
+    w.until(|jobs| jobs[1].limit == 200_000 && jobs[1].state == State::Running).await;
+    let start = Instant::now();
+    w.until(|jobs| jobs[1].state == DONE).await;
+    assert!(start.elapsed() > Duration::from_millis(1000), "{:?}", start.elapsed());
+    assert_eq!(get(&w.there, "file").len(), 300_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_shows_how_far_it_is_and_stops() {
+    let mut w = Window::open(|f| f.slow_delete = Duration::from_millis(20)).await;
+    for i in 0..300 {
+        make(&w.there, &format!("d/{i}"), b"");
+    }
+    w.ask(Ask::Delete(vec![path("/d")]));
+    let jobs = w.until(|jobs| jobs.first().is_some_and(|j| j.done > 0)).await;
+    assert_eq!((jobs[0].task, jobs[0].total, jobs[0].name.as_str()), (Task::Delete, 301, "d"));
+    w.ask(Ask::Stop(jobs[0].id));
+    let jobs = w.settled().await;
+    assert_eq!(jobs[0].state, State::Stopped);
+    let left = all(&w.there).len() as u64;
+    assert!(left > 1);
+    assert_eq!(left + jobs[0].done, 301);
 }

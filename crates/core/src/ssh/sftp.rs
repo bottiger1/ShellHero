@@ -4,19 +4,20 @@
 //! while folders can still be opened. Nothing that exists is replaced without being told to.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
     io,
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use russh::{
+    Channel,
     ChannelMsg, ChannelStream,
     client::{self, Handle},
 };
@@ -26,7 +27,7 @@ use russh_sftp::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
 };
 
@@ -39,6 +40,10 @@ pub type RemotePath = SftpString;
 pub enum Ask {
     /// Shows a folder. An empty path is the user's own. The number comes back with the answer.
     List { path: RemotePath, ticket: u64 },
+    /// Gives up reading the folder that was asked for last.
+    StopList,
+    /// When the things in a folder were made. There is no answer when the server cannot tell.
+    Created(RemotePath),
     MakeFolder(RemotePath),
     /// An empty one. Does nothing when the name is taken.
     MakeFile(RemotePath),
@@ -53,10 +58,15 @@ pub enum Ask {
     /// What to do about files that exist, for a job in [`State::Exists`].
     Decide { id: u64, replace: bool },
     Stop(u64),
+    Pause { id: u64, pause: bool },
+    /// The most bytes in a second. Zero is no limit.
+    Limit { id: u64, limit: u64 },
     /// Gets one file, to be changed on this PC. The number comes back with the answer.
     Fetch { path: RemotePath, to: PathBuf, ticket: u64 },
     /// Puts a changed file back, if the one on the server is still as expected. None is no file.
     Save { from: PathBuf, to: RemotePath, expected: Option<Stamp>, ticket: u64 },
+    /// Stops a [`Ask::Fetch`] or [`Ask::Save`] by its number.
+    StopEdit(u64),
     /// Forgets the jobs that ended.
     Clear,
 }
@@ -64,11 +74,14 @@ pub enum Ask {
 #[derive(Debug)]
 pub enum Told {
     Listed { ticket: u64, result: Result<Listing, String> },
+    Created { path: RemotePath, times: Vec<Times> },
     /// A change on the server was made, or not.
     Changed(Result<(), String>),
     Jobs(Vec<Job>),
     Fetched { ticket: u64, result: Result<Stamp, String> },
     Saved { ticket: u64, result: Result<Saved, String> },
+    /// How far a fetch or a save is, in bytes.
+    Editing { ticket: u64, done: u64, total: u64, pace: Pace },
     /// The first message, for reading files from outside the window.
     Ready(Source),
     /// The server has no file access. Nothing comes after this.
@@ -97,6 +110,37 @@ pub struct Listing {
     pub read: Instant,
 }
 
+/// What a shell on the server says about one thing in a folder. The file protocol itself does not
+/// know when something was made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Times {
+    name: Vec<u8>,
+    created: Option<u32>,
+    modified: Option<u32>,
+}
+
+impl Listing {
+    pub fn add_times(&mut self, times: Vec<Times>) {
+        let times: HashMap<_, _> = times.iter().map(|t| (t.name.as_slice(), t)).collect();
+        let known = |e: &Entry| times.get(last(e.path.as_bytes())).map(|t| (t.created, t.modified == e.modified));
+        // The shell can see other folders under the same path than the file protocol. Some files
+        // may have changed since, but not most.
+        let same: Vec<_> = self.entries.iter().filter(|e| !e.link).filter_map(known).map(|(_, same)| same).collect();
+        if same.iter().filter(|same| **same).count() * 2 < same.len() {
+            return;
+        }
+        for e in &mut self.entries {
+            e.created = known(e).and_then(|(created, _)| created);
+        }
+    }
+
+    /// Takes over what an older list of the same folder knew, until there is news.
+    pub fn keep_times(&mut self, old: &Listing) {
+        let old: HashMap<_, _> = old.entries.iter().filter_map(|e| Some((&e.path, e.created?))).collect();
+        self.entries.iter_mut().filter(|e| e.created.is_none()).for_each(|e| e.created = old.get(&e.path).copied());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Folder,
@@ -118,6 +162,8 @@ pub struct Entry {
     pub size: u64,
     /// Seconds since 1970.
     pub modified: Option<u32>,
+    /// Comes later than the rest, with [`Told::Created`].
+    pub created: Option<u32>,
     /// Such as "drwxr-xr-x". Empty when the server does not say, like the owner.
     pub permissions: String,
     /// Such as "root:root", or numbers.
@@ -142,16 +188,120 @@ impl State {
     }
 }
 
-/// One file or folder being copied.
+/// How fast something goes. Zero and nothing while that is not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pace {
+    /// Bytes in a second, or files and folders.
+    pub speed: u64,
+    /// Seconds until it is done.
+    pub left: Option<u64>,
+}
+
+/// Measures over the last seconds, because the speed of each moment jumps.
+#[derive(Debug, Default)]
+struct Meter(VecDeque<(Instant, u64)>);
+
+impl Meter {
+    fn pace(&mut self, now: Instant, done: u64, total: u64) -> Pace {
+        self.0.push_back((now, done));
+        while self.0.len() > 2 && now - self.0[0].0 > Duration::from_secs(5) {
+            self.0.pop_front();
+        }
+        let (since, before) = self.0[0];
+        let time = (now - since).as_secs_f64();
+        let count = done.saturating_sub(before) as f64;
+        if time < 1. || count == 0. {
+            return Pace::default();
+        }
+        let left = (total.saturating_sub(done) as f64 * time / count).ceil();
+        Pace { speed: (count / time) as u64, left: Some(left as u64) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Task {
+    Upload,
+    Download,
+    Delete,
+}
+
+/// One file or folder being copied, or some being deleted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub id: u64,
     pub name: String,
-    pub upload: bool,
-    /// Bytes. The total is only known once it runs.
+    pub task: Task,
+    /// Bytes, or files and folders to delete. The total is only known once it runs.
     pub done: u64,
     pub total: u64,
+    pub pace: Pace,
+    pub paused: bool,
+    /// The most bytes in a second. Zero is no limit.
+    pub limit: u64,
     pub state: State,
+}
+
+/// Keeps copying below a number of bytes in a second.
+#[derive(Debug)]
+struct Speed {
+    limit: watch::Sender<u64>,
+    /// When all that was let through is paid for.
+    free: Mutex<Option<Instant>>,
+}
+
+impl Default for Speed {
+    fn default() -> Self {
+        Self { limit: watch::channel(0).0, free: Mutex::new(None) }
+    }
+}
+
+impl Speed {
+    fn set(&self, limit: u64) {
+        self.limit.send_if_modified(|old| {
+            *self.free.lock().unwrap() = None;
+            std::mem::replace(old, limit) != limit
+        });
+    }
+
+    /// How much to copy at once, so that it goes evenly.
+    fn chunk(&self) -> usize {
+        match *self.limit.borrow() {
+            0 => CHUNK,
+            limit => usize::try_from(limit / 4).unwrap_or(CHUNK).clamp(1024, CHUNK),
+        }
+    }
+
+    /// Waits until this much may have been copied.
+    async fn pass(&self, bytes: usize) {
+        let mut changes = self.limit.subscribe();
+        let limit = *changes.borrow_and_update();
+        if limit == 0 {
+            return;
+        }
+        // It may have been read before there was a limit, which is no reason to wait for minutes.
+        let bytes = (bytes as u64).min(limit);
+        let until = {
+            let (mut free, now) = (self.free.lock().unwrap(), Instant::now());
+            // What was not used for a moment is not lost, or it would never quite reach the limit.
+            let from = free.map_or(now, |free| free.max(now - Duration::from_millis(250)));
+            *free.insert(from + Duration::from_secs_f64(bytes as f64 / limit as f64))
+        };
+        tokio::select! {
+            () = tokio::time::sleep_until(until.into()) => {}
+            _ = changes.changed() => {}
+        }
+    }
+}
+
+const CHUNK: usize = 256 * 1024;
+
+/// Counts for all connections together.
+static ALL: LazyLock<Speed> = LazyLock::new(Speed::default);
+
+/// Sets the most bytes in a second for everything that is copied, in both directions together.
+/// Zero is no limit.
+pub fn limit_all(limit: u64) {
+    ALL.set(limit);
 }
 
 /// The window's end.
@@ -312,15 +462,20 @@ impl Deref for Server {
 struct Room {
     entries: usize,
     bytes: usize,
+    /// Nobody waits for it any more.
+    stop: Arc<AtomicBool>,
 }
 
 impl Room {
     fn new() -> Self {
-        Self { entries: MOST_STEPS, bytes: 256 * 1024 * 1024 }
+        Self { entries: MOST_STEPS, bytes: 256 * 1024 * 1024, stop: Arc::default() }
     }
 
     /// Makes room for a part of this folder.
     fn take(&mut self, folder: &RemotePath, name: &Name) -> Result<(), Error> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(Error::Limited("Stopped.".into()));
+        }
         let folder = folder.as_bytes().len();
         // Every entry is kept with its whole path, and that of the copy on this PC, where a byte
         // can become three.
@@ -332,7 +487,7 @@ impl Room {
         // An empty answer counts too, or a server could go on with those.
         let left = (self.entries.checked_sub(name.files.len().max(1)), self.bytes.checked_sub(bytes));
         let (Some(entries), Some(bytes)) = left else { return Err(Error::Limited(TOO_MANY.into())) };
-        *self = Self { entries, bytes };
+        (self.entries, self.bytes) = (entries, bytes);
         Ok(())
     }
 }
@@ -473,9 +628,10 @@ impl Source {
                     file.seek(io::SeekFrom::Start(at)).await?;
                 }
                 loop {
-                    let mut chunk = vec![0; 256 * 1024];
+                    let mut chunk = vec![0; ALL.chunk()];
                     let n = file.read(&mut chunk).await?;
                     chunk.truncate(n);
+                    ALL.pass(n).await;
                     if send.send(Ok(chunk)).await.is_err() || n == 0 {
                         return Ok::<_, Halt>(());
                     }
@@ -522,6 +678,7 @@ impl Reader {
 enum What {
     Upload { from: PathBuf, to: RemotePath },
     Download { from: RemotePath, to: PathBuf },
+    Delete(Vec<RemotePath>),
 }
 
 /// Files by their whole path, here or on the server.
@@ -533,6 +690,12 @@ struct Work {
     replace: Option<bool>,
     /// What the user was asked about. An answer counts for nothing else.
     asked: Places,
+    pause: watch::Sender<bool>,
+    speed: Arc<Speed>,
+    since: Instant,
+    meter: Meter,
+    /// Most of what is deleted is gone before anyone could look at a progress bar.
+    shown: bool,
 }
 
 /// What a running job and the desk share.
@@ -541,9 +704,16 @@ struct Progress {
     done: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     stop: watch::Receiver<bool>,
+    pause: watch::Receiver<bool>,
+    speed: Arc<Speed>,
 }
 
 impl Progress {
+    /// For something that cannot be paused.
+    fn new(stop: watch::Receiver<bool>) -> Self {
+        Self { done: Arc::default(), total: Arc::default(), stop, pause: watch::channel(false).1, speed: Arc::default() }
+    }
+
     /// Runs something until the user stops the job.
     async fn or_stop<T>(&self, work: impl Future<Output = Result<T, Halt>>) -> Result<T, Halt> {
         let mut stop = self.stop.clone();
@@ -557,12 +727,45 @@ impl Progress {
     fn add(&self, bytes: u64) {
         self.done.fetch_add(bytes, Ordering::Relaxed);
     }
+
+    /// Left out, which says nothing about the speed.
+    fn skip(&self, bytes: u64) {
+        self.total.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    /// Something to copy into, as large as should be copied at once.
+    fn buffer(&self) -> Vec<u8> {
+        vec![0; self.speed.chunk().min(ALL.chunk())]
+    }
+
+    /// Counts what was copied, and waits as long as the user wants.
+    async fn copied(&self, bytes: usize) {
+        self.add(bytes as u64);
+        self.speed.pass(bytes).await;
+        ALL.pass(bytes).await;
+        let _ = self.pause.clone().wait_for(|pause| !*pause).await;
+    }
+
+    fn now(&self) -> (u64, u64) {
+        (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed))
+    }
 }
 
 struct Running {
     id: u64,
+    task: tokio::task::Id,
     progress: Progress,
     stop: watch::Sender<bool>,
+}
+
+/// A file on its way to or from an editor.
+struct Editing {
+    ticket: u64,
+    task: tokio::task::Id,
+    progress: Progress,
+    stop: watch::Sender<bool>,
+    told: (u64, u64, Pace),
+    meter: Meter,
 }
 
 /// How long removing an unfinished file may take.
@@ -582,11 +785,17 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
     let _ = desk.told.send(Told::Ready(source));
     let mut work: Vec<Work> = Vec::new();
     let mut next_id = 0;
-    let mut running: Option<Running> = None;
+    // One that copies and one that deletes, and those that are paused.
+    let mut running: Vec<Running> = Vec::new();
     // All of them end with this function.
     let mut jobs = JoinSet::new();
     let mut edits = JoinSet::new();
-    let (quit, quitting) = watch::channel(false);
+    let mut editing: Vec<Editing> = Vec::new();
+    let mut stop_list = Arc::new(AtomicBool::new(false));
+    // Until the server turns out not to have a shell that can tell.
+    let knows_times = Arc::new(AtomicBool::new(true));
+    // Dropping it ends the question that is under way.
+    let mut _asking_times = oneshot::channel::<()>().0;
     let mut small = JoinSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     loop {
@@ -595,10 +804,9 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
             ask = desk.asks.recv() => {
                 let Some(ask) = ask else {
                     // Leaves no unfinished file on the server.
-                    let _ = quit.send(true);
-                    if let Some(r) = &running {
-                        let _ = r.stop.send(true);
-                    }
+                    running.iter().map(|r| &r.stop).chain(editing.iter().map(|e| &e.stop)).for_each(|stop| {
+                        let _ = stop.send(true);
+                    });
                     let ended = async {
                         while jobs.join_next().await.is_some() {}
                         while edits.join_next().await.is_some() {}
@@ -618,13 +826,67 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
                         let to = to.join(local_name_of(&from));
                         work.push(Work::new(next_id, name_of(&from), What::Download { from, to }));
                     },
+                    Ask::Delete(paths) => if let Some(first) = paths.first() {
+                        next_id += 1;
+                        let name = match paths.len() {
+                            1 => name_of(first),
+                            n => format!("{n} items"),
+                        };
+                        work.push(Work::new(next_id, name, What::Delete(paths)));
+                    },
+                    Ask::Pause { id, pause } => for w in work.iter_mut().filter(|w| w.job.id == id) {
+                        w.job.paused = pause;
+                        w.pause.send_replace(pause);
+                    },
+                    Ask::Limit { id, limit } => for w in work.iter_mut().filter(|w| w.job.id == id) {
+                        w.job.limit = limit;
+                        w.speed.set(limit);
+                    },
+                    Ask::StopEdit(ticket) => {
+                        news = false;
+                        editing.iter().filter(|e| e.ticket == ticket).for_each(|e| {
+                            let _ = e.stop.send(true);
+                        });
+                    }
+                    Ask::StopList => {
+                        news = false;
+                        stop_list.store(true, Ordering::Relaxed);
+                    }
+                    Ask::List { path, ticket } => {
+                        news = false;
+                        // Only the latest one matters.
+                        stop_list.store(true, Ordering::Relaxed);
+                        stop_list = Arc::default();
+                        let (sftp, told, stop) = (sftp.clone(), desk.told.clone(), stop_list.clone());
+                        small.spawn(async move {
+                            let name = shown(path.as_bytes());
+                            let result = list(&sftp, path, stop).await;
+                            let result = result.map_err(|e| format!("{name}: {}", say(&e)).trim_start_matches(": ").into());
+                            let _ = told.send(Told::Listed { ticket, result });
+                        });
+                    }
+                    Ask::Created(path) => {
+                        news = false;
+                        if knows_times.load(Ordering::Relaxed) {
+                            let (handle, told, knows) = (handle.clone(), desk.told.clone(), knows_times.clone());
+                            let (asking, given_up) = oneshot::channel();
+                            _asking_times = asking;
+                            small.spawn(async move {
+                                match times(&handle, &path, given_up).await {
+                                    Some(times) if times.is_empty() => {}
+                                    Some(times) => { let _ = told.send(Told::Created { path, times }); }
+                                    None => knows.store(false, Ordering::Relaxed),
+                                }
+                            });
+                        }
+                    }
                     Ask::Decide { id, replace } => for w in work.iter_mut().filter(|w| w.job.id == id) {
                         if let State::Exists(_) = w.job.state {
                             (w.job.state, w.replace) = (State::Waiting, Some(replace));
                         }
                     },
                     Ask::Stop(id) => {
-                        if let Some(r) = running.as_ref().filter(|r| r.id == id) {
+                        if let Some(r) = running.iter().find(|r| r.id == id) {
                             let _ = r.stop.send(true);
                         } else {
                             work.iter_mut().filter(|w| w.job.id == id && !w.job.state.ended()).for_each(|w| w.job.state = State::Stopped);
@@ -634,10 +896,14 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
                     ask @ (Ask::Fetch { .. } | Ask::Save { .. }) => {
                         news = false;
                         next_id += 1;
-                        let progress = Progress { done: Arc::default(), total: Arc::default(), stop: quitting.clone() };
+                        let (Ask::Fetch { ticket, .. } | Ask::Save { ticket, .. }) = ask else { continue };
+                        let (stop, stopped) = watch::channel(false);
+                        let progress = Progress::new(stopped);
+                        let shared = progress.clone();
                         let copy = Copy { sftp: sftp.clone(), id: next_id, replace: None, asked: Places::new(), progress };
                         let told = desk.told.clone();
-                        edits.spawn(async move { let _ = told.send(copy.edit(ask).await); });
+                        let task = edits.spawn(async move { let _ = told.send(copy.edit(ask).await); }).id();
+                        editing.push(Editing { ticket, task, progress: shared, stop, told: Default::default(), meter: Meter::default() });
                     }
                     ask => {
                         news = false;
@@ -647,9 +913,15 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
                 }
             }
             _ = alive.changed() => return,
-            Some(ended) = jobs.join_next(), if !jobs.is_empty() => {
-                if let (Some(r), Some(w)) = (&running, running.as_ref().and_then(|r| work.iter_mut().find(|w| w.job.id == r.id))) {
+            Some(ended) = jobs.join_next_with_id(), if !jobs.is_empty() => {
+                let (task, ended) = match ended {
+                    Ok((task, result)) => (task, Ok(result)),
+                    Err(e) => (e.id(), Err(e)),
+                };
+                let Some(r) = running.iter().position(|r| r.task == task).map(|i| running.swap_remove(i)) else { continue };
+                if let Some(w) = work.iter_mut().find(|w| w.job.id == r.id) {
                     w.follow(&r.progress);
+                    w.shown = true;
                     w.job.state = match ended {
                         Ok(Err(Halt::Exists(names, places))) => {
                             w.asked = places;
@@ -660,32 +932,55 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
                         Ok(Err(Halt::Failed(why))) => State::Failed(why),
                         Err(_) => State::Failed("An error inside the app.".into()),
                     };
-                    if w.job.upload && w.job.state.ended() {
+                    if w.job.task != Task::Download && w.job.state.ended() {
                         let _ = desk.told.send(Told::Changed(Ok(())));
                     }
                 }
-                running = None;
+                // There is nothing left to say about it.
+                work.retain(|w| w.job.id != r.id || w.job.task != Task::Delete || !matches!(w.job.state, State::Done { .. }));
             }
-            Some(_) = edits.join_next(), if !edits.is_empty() => news = false,
+            Some(ended) = edits.join_next_with_id(), if !edits.is_empty() => {
+                news = false;
+                let task = ended.map_or_else(|e| e.id(), |(task, ())| task);
+                editing.retain(|e| e.task != task);
+            }
             Some(_) = small.join_next(), if !small.is_empty() => news = false,
-            _ = tick.tick(), if running.is_some() => {
-                news = running.as_ref().is_some_and(|r| {
-                    work.iter_mut().find(|w| w.job.id == r.id).is_some_and(|w| w.follow(&r.progress))
-                });
+            _ = tick.tick(), if !running.is_empty() || !editing.is_empty() => {
+                news = false;
+                for w in &mut work {
+                    if !w.shown && w.since.elapsed() > Duration::from_millis(500) {
+                        w.shown = true;
+                        news = true;
+                    }
+                    if let Some(r) = running.iter().find(|r| r.id == w.job.id) {
+                        news |= w.follow(&r.progress);
+                    }
+                }
+                for e in &mut editing {
+                    let (done, total) = e.progress.now();
+                    let pace = e.meter.pace(Instant::now(), done, total);
+                    if std::mem::replace(&mut e.told, (done, total, pace)) != (done, total, pace) {
+                        let _ = desk.told.send(Told::Editing { ticket: e.ticket, done, total, pace });
+                    }
+                }
             }
         }
-        if running.is_none()
-            && let Some(w) = work.iter_mut().find(|w| w.job.state == State::Waiting)
-        {
+        // Deleting does not wait for what is copied, and nothing waits for what is paused.
+        for deletes in [false, true] {
+            let kind = |w: &Work| (w.job.task == Task::Delete) == deletes && !w.job.paused;
+            if work.iter().any(|w| kind(w) && w.job.state == State::Running) {
+                continue;
+            }
+            let Some(w) = work.iter_mut().find(|w| kind(w) && w.job.state == State::Waiting) else { continue };
             w.job.state = State::Running;
             let (stop, stopped) = watch::channel(false);
-            let progress = Progress { done: Arc::default(), total: Arc::default(), stop: stopped };
-            running = Some(Running { id: w.job.id, progress: progress.clone(), stop });
-            let copy = Copy { sftp: sftp.clone(), id: w.job.id, replace: w.replace, asked: w.asked.clone(), progress };
+            let progress = Progress { pause: w.pause.subscribe(), speed: w.speed.clone(), ..Progress::new(stopped) };
+            let copy = Copy { sftp: sftp.clone(), id: w.job.id, replace: w.replace, asked: w.asked.clone(), progress: progress.clone() };
             let what = w.what.clone();
-            jobs.spawn(async move { copy.run(what).await });
+            let task = jobs.spawn(async move { copy.run(what).await }).id();
+            running.push(Running { id: w.job.id, task, progress, stop });
         }
-        if news && desk.told.send(Told::Jobs(work.iter().map(|w| w.job.clone()).collect())).is_err() {
+        if news && desk.told.send(Told::Jobs(work.iter().filter(|w| w.shown).map(|w| w.job.clone()).collect())).is_err() {
             return;
         }
     }
@@ -693,27 +988,40 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
 
 impl Work {
     fn new(id: u64, name: String, what: What) -> Self {
-        let upload = matches!(what, What::Upload { .. });
-        Self { job: Job { id, name, upload, done: 0, total: 0, state: State::Waiting }, what, replace: None, asked: Places::new() }
+        let task = match what {
+            What::Upload { .. } => Task::Upload,
+            What::Download { .. } => Task::Download,
+            What::Delete(_) => Task::Delete,
+        };
+        Self {
+            job: Job { id, name, task, done: 0, total: 0, pace: Pace::default(), paused: false, limit: 0, state: State::Waiting },
+            what,
+            replace: None,
+            asked: Places::new(),
+            pause: watch::channel(false).0,
+            speed: Arc::default(),
+            since: Instant::now(),
+            meter: Meter::default(),
+            shown: task != Task::Delete,
+        }
     }
 
     /// Whether there was anything new.
     fn follow(&mut self, progress: &Progress) -> bool {
-        let now = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
-        let old = std::mem::replace(&mut (self.job.done, self.job.total), now);
-        (self.job.done, self.job.total) = now;
-        old != now
+        let old = (self.job.done, self.job.total, self.job.pace);
+        (self.job.done, self.job.total) = progress.now();
+        // Counting what there is to do is not a part of doing it.
+        if self.job.paused || self.job.done == 0 {
+            self.meter = Meter::default();
+        }
+        self.job.pace = self.meter.pace(Instant::now(), self.job.done, self.job.total);
+        old != (self.job.done, self.job.total, self.job.pace)
     }
 }
 
 async fn answer(sftp: &Arc<Server>, ask: Ask) -> Told {
     let changed = |result: Result<(), Error>, name: String| Told::Changed(result.map_err(|e| format!("{name}: {}", say(&e))));
     match ask {
-        Ask::List { path, ticket } => {
-            let name = shown(path.as_bytes());
-            let result = list(sftp, path).await;
-            Told::Listed { ticket, result: result.map_err(|e| format!("{name}: {}", say(&e)).trim_start_matches(": ").into()) }
-        }
         Ask::MakeFolder(path) => {
             let name = name_of(&path);
             changed(sftp.create_dir(path).await, name)
@@ -734,15 +1042,6 @@ async fn answer(sftp: &Arc<Server>, ask: Ask) -> Told {
             }
             let name = name_of(&from);
             changed(sftp.rename(from, to).await, name)
-        }
-        Ask::Delete(paths) => {
-            for path in paths {
-                let name = name_of(&path);
-                if let Err(e) = delete(sftp, path).await {
-                    return changed(Err(e), name);
-                }
-            }
-            Told::Changed(Ok(()))
         }
         _ => Told::Changed(Ok(())),
     }
@@ -837,11 +1136,11 @@ fn kind(m: &Metadata) -> Kind {
     }
 }
 
-async fn list(sftp: &Arc<Server>, path: RemotePath) -> Result<Listing, Error> {
+async fn list(sftp: &Arc<Server>, path: RemotePath, stop: Arc<AtomicBool>) -> Result<Listing, Error> {
     let path = sftp.canonicalize(if path.is_empty() { RemotePath::from(".") } else { path }).await?;
     let mut entries = Vec::new();
     let mut links = JoinSet::new();
-    for (path, m) in read(sftp, &path, &mut Room::new()).await? {
+    for (path, m) in read(sftp, &path, &mut Room { stop: stop.clone(), ..Room::new() }).await? {
         // Asking about each takes time. Nobody looks at more than this.
         if m.is_symlink() && links.len() < 10_000 {
             let (sftp, target) = (sftp.clone(), path.clone());
@@ -857,12 +1156,16 @@ async fn list(sftp: &Arc<Server>, path: RemotePath) -> Result<Listing, Error> {
             broken: false,
             size: m.len(),
             modified: m.mtime,
+            created: None,
             permissions: permission_text(&m),
             owner: owner_text(&m),
         });
     }
     let mut targets = HashMap::new();
     while let Some(target) = links.join_next().await {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::Limited("Stopped.".into()));
+        }
         if let Ok((path, result)) = target {
             targets.insert(path, result);
         }
@@ -878,27 +1181,63 @@ async fn list(sftp: &Arc<Server>, path: RemotePath) -> Result<Listing, Error> {
     Ok(Listing { path, entries, read: Instant::now() })
 }
 
-/// Deletes a file, a link, or a folder with everything in it. Never what a link leads to.
-async fn delete(sftp: &Server, path: RemotePath) -> Result<(), Error> {
-    if !sftp.symlink_metadata(path.clone()).await?.is_dir() {
-        return sftp.remove_file(path).await;
-    }
-    let (mut folders, mut at, mut room) = (vec![path], 0, Room::new());
-    while at < folders.len() {
-        for (path, m) in read(sftp, &folders[at], &mut room).await? {
-            if m.is_dir() {
-                folders.push(path);
-            } else {
-                sftp.remove_file(path).await?;
-            }
+/// Prints when each thing in the current folder was made and changed, with GNU's tools or BSD's.
+/// Both write seconds since 1970.
+const TIMES: &str = r#"
+if stat -c %W . >/dev/null 2>&1
+then exec find . -maxdepth 1 -exec stat -c "%W %Y %n" {} + 2>/dev/null
+else exec find . -maxdepth 1 -exec stat -f "%B %m %N" {} + 2>/dev/null
+fi
+"#;
+
+/// Asks a shell on the server. Nothing when it has none that can tell.
+async fn times(handle: &Handle<Client>, path: &RemotePath, given_up: oneshot::Receiver<()>) -> Option<Vec<Times>> {
+    let mut channel = handle.channel_open_session().await.ok()?;
+    let times = tokio::select! {
+        times = ask_times(&mut channel, path) => times,
+        // A large folder on a slow server is no reason not to ask about others.
+        () = tokio::time::sleep(Duration::from_secs(20)) => Some(Vec::new()),
+        _ = given_up => Some(Vec::new()),
+    };
+    let _ = channel.close().await;
+    times
+}
+
+async fn ask_times(channel: &mut Channel<client::Msg>, path: &RemotePath) -> Option<Vec<Times>> {
+    // The path is not part of the command, where the user's own shell could read more into it. This
+    // one is known to take everything between single quotes as it is.
+    channel.exec(true, "sh").await.ok()?;
+    let mut script = b"cd '".to_vec();
+    script.extend(path.as_bytes().iter().flat_map(|b| if *b == b'\'' { b"'\\''".to_vec() } else { vec![*b] }));
+    script.extend(b"' || exit 3");
+    script.extend(TIMES.as_bytes());
+    channel.data_bytes(script).await.ok()?;
+    channel.eof().await.ok()?;
+    let (mut text, mut status) = (Vec::new(), None);
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } if text.len() + data.len() <= 64 * 1024 * 1024 => text.extend_from_slice(&data),
+            ChannelMsg::Data { .. } | ChannelMsg::Failure => break,
+            ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            _ => {}
         }
-        at += 1;
     }
-    // The innermost ones were found last.
-    for folder in folders.into_iter().rev() {
-        sftp.remove_dir(folder).await?;
-    }
-    Ok(())
+    let times = read_times(&text);
+    // This folder may be the only one the shell cannot see.
+    (!times.is_empty() || status == Some(3)).then_some(times)
+}
+
+fn read_times(text: &[u8]) -> Vec<Times> {
+    // Zero and less stand for unknown.
+    let time = |part: &[u8]| std::str::from_utf8(part).ok()?.parse::<i64>().ok();
+    let known = |time: i64| u32::try_from(time).ok().filter(|time| *time > 0);
+    let read = |line: &[u8]| {
+        let mut parts = line.splitn(3, |b| *b == b' ');
+        let (created, modified, name) = (time(parts.next()?)?, time(parts.next()?)?, parts.next()?);
+        let name = name.strip_prefix(b"./").unwrap_or(name).to_vec();
+        Some(Times { name, created: known(created), modified: known(modified) })
+    };
+    text.split(|b| *b == b'\n').filter_map(read).collect()
 }
 
 /// Something to make, in order.
@@ -958,7 +1297,79 @@ impl Copy {
         match what {
             What::Upload { from, to } => self.upload(from, to).await,
             What::Download { from, to } => self.download(from, to).await,
+            What::Delete(paths) => self.delete(paths).await.map(|()| 0),
         }
+    }
+
+    // --- Deleting
+
+    /// Deletes files, links, and folders with everything in them. Never what a link leads to.
+    async fn delete(&self, paths: Vec<RemotePath>) -> Result<(), Halt> {
+        let count = |n: usize| self.progress.total.store(n as u64, Ordering::Relaxed);
+        let (mut files, mut folders, mut room) = (VecDeque::new(), Vec::new(), Room::new());
+        for path in paths {
+            let name = name_of(&path);
+            let look = async {
+                if !self.sftp.symlink_metadata(path.clone()).await?.is_dir() {
+                    files.push_back(path);
+                    return Ok(());
+                }
+                let mut at = folders.len();
+                folders.push(path);
+                while at < folders.len() {
+                    for (path, m) in read(&self.sftp, &folders[at], &mut room).await? {
+                        if m.is_dir() { folders.push(path) } else { files.push_back(path) }
+                    }
+                    at += 1;
+                    count(files.len() + folders.len());
+                }
+                Ok(())
+            };
+            about(name, self.progress.or_stop(look).await)?;
+        }
+        count(files.len() + folders.len());
+        // Waiting for the answer to each would take long when the server is far away.
+        let mut asked = JoinSet::new();
+        let count = |answer: Result<(String, Result<(), Error>), tokio::task::JoinError>| {
+            let (name, result) = answer.map_err(io::Error::from)?;
+            about(name, result.map_err(Halt::from))?;
+            self.progress.add(1);
+            Ok(())
+        };
+        let result = loop {
+            while asked.len() < 16
+                && let Some(path) = files.pop_front()
+            {
+                let sftp = self.sftp.clone();
+                asked.spawn(async move { (name_of(&path), sftp.remove_file(path).await) });
+            }
+            match self.progress.or_stop(async { Ok(asked.join_next().await) }).await {
+                Ok(Some(answer)) => {
+                    if let Err(e) = count(answer) {
+                        break Err(e);
+                    }
+                }
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        if result.is_err() {
+            // The server still does what it was asked before, so that counts too.
+            let rest = async {
+                while let Some(answer) = asked.join_next().await {
+                    let _ = count(answer);
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(5), rest).await;
+            return result;
+        }
+        // The innermost ones were found last.
+        for folder in folders.into_iter().rev() {
+            let name = name_of(&folder);
+            about(name, self.progress.or_stop(async { Ok(self.sftp.remove_dir(folder).await?) }).await)?;
+            self.progress.add(1);
+        }
+        Ok(())
     }
 
     // --- For an editor
@@ -978,6 +1389,7 @@ impl Copy {
         if kind(&m) != Kind::File {
             return Err(Halt::Failed("This is not a file.".into()));
         }
+        self.progress.total.store(m.len(), Ordering::Relaxed);
         self.progress.or_stop(self.download_file(path, to)).await?;
         Ok(stamp(&m))
     }
@@ -992,6 +1404,7 @@ impl Copy {
         if now != expected {
             return Ok(Saved::Changed(now));
         }
+        self.progress.total.store(tokio::fs::metadata(from).await?.len(), Ordering::Relaxed);
         self.upload_file(from, to, old.as_ref()).await?;
         Ok(Saved::Done(stamp(&self.sftp.metadata(to.clone()).await?)))
     }
@@ -1017,7 +1430,7 @@ impl Copy {
                     let made = self.progress.or_stop(async { Ok(self.sftp.create_dir(path.clone()).await?) }).await;
                     about(name_of(path), made)?;
                 }
-                Step::File { to, size, .. } if self.replace == Some(false) && there.contains_key(to) => self.progress.add(*size),
+                Step::File { to, size, .. } if self.replace == Some(false) && there.contains_key(to) => self.progress.skip(*size),
                 Step::File { from, to, .. } => about(name_of(to), self.upload_file(from, to, there.get(to)).await)?,
             }
         }
@@ -1124,15 +1537,15 @@ impl Copy {
     }
 
     async fn send(&self, mut from: tokio::fs::File, mut to: russh_sftp::client::fs::File) -> Result<(), Halt> {
-        let mut buffer = vec![0; 256 * 1024];
         loop {
+            let mut buffer = self.progress.buffer();
             let n = from.read(&mut buffer).await?;
             if n == 0 {
                 // Waits until the server has all of it.
                 return Ok(to.shutdown().await?);
             }
             to.write_all(&buffer[..n]).await?;
-            self.progress.add(n as u64);
+            self.progress.copied(n).await;
         }
     }
 
@@ -1158,7 +1571,7 @@ impl Copy {
         for step in &steps {
             match step {
                 Step::Folder(path) => about(file_name(path), tokio::fs::create_dir_all(path).await.map_err(Halt::from))?,
-                Step::File { to, size, .. } if self.replace == Some(false) && to.exists() => self.progress.add(*size),
+                Step::File { to, size, .. } if self.replace == Some(false) && to.exists() => self.progress.skip(*size),
                 Step::File { from, to, .. } => about(name_of(from), self.progress.or_stop(self.download_file(from, to)).await)?,
             }
         }
@@ -1175,14 +1588,14 @@ impl Copy {
         let mut part = Part(None);
         let mut file = tokio::fs::File::create_new(&path).await?;
         part.0 = Some(path.clone());
-        let mut buffer = vec![0; 256 * 1024];
         loop {
+            let mut buffer = self.progress.buffer();
             let n = source.read(&mut buffer).await?;
             if n == 0 {
                 break;
             }
             file.write_all(&buffer[..n]).await?;
-            self.progress.add(n as u64);
+            self.progress.copied(n).await;
         }
         file.flush().await?;
         let file = file.into_std().await;

@@ -8,7 +8,7 @@ use gpui_kit::{
     WindowBounds, WindowOptions, actions,
     assets::IconName as Lucide,
     component::{
-        ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         list::ListItem,
@@ -16,7 +16,7 @@ use gpui_kit::{
         tab::{Tab, TabBar},
         tree::{TreeEvent, TreeItem, TreeState, tree},
     },
-    div, point, prelude::*, px, relative, size,
+    WindowControlArea, deferred, div, point, prelude::*, px, relative, size,
 };
 use sshtabs_core::store::{SavedTab, Server, TabKind, clean_folder, new_id};
 
@@ -123,6 +123,42 @@ fn others(this: EntityId, cx: &App) -> Vec<(AnyWindowHandle, Entity<Workspace>)>
 pub const WINDOW: Size<Pixels> = size(px(1100.), px(700.));
 
 /// Opens a window with the servers in it, and lets `then` add to it.
+/// Takes the place of the one Windows draws.
+fn title_bar(content: impl IntoElement, window: &Window, cx: &App) -> TitleBar {
+    let theme = cx.theme();
+    let button = |id: &'static str, icon: IconName, area: WindowControlArea| {
+        let close = matches!(area, WindowControlArea::Close);
+        let (over, text) = if close { (theme.danger, theme.danger_foreground) } else { (theme.secondary_hover, theme.secondary_foreground) };
+        // Windows itself does what they are for.
+        div()
+            .id(id)
+            .occlude()
+            .window_control_area(area)
+            .size(px(34.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |s| s.bg(over).text_color(text))
+            .child(Icon::new(icon).small())
+    };
+    let size = if window.is_maximized() { IconName::WindowRestore } else { IconName::WindowMaximize };
+    let buttons = div()
+        .flex()
+        .text_color(theme.sidebar_foreground)
+        .child(button("minimize", IconName::WindowMinimize, WindowControlArea::Min))
+        .child(button("maximize", size, WindowControlArea::Max))
+        .child(button("close-window", IconName::WindowClose, WindowControlArea::Close));
+    TitleBar::new()
+        .window_controls(false)
+        .pl_1()
+        .border_color(theme.border)
+        .bg(theme.sidebar)
+        .text_color(theme.sidebar_foreground)
+        .child(content)
+        // Above dialogs, which cover the rest of the window.
+        .child(div().w(px(102.)).h(px(34.)).flex_none().child(deferred(buttons).with_priority(1000)))
+}
+
 pub fn open_window(
     bounds: Bounds<Pixels>,
     display_id: Option<DisplayId>,
@@ -130,6 +166,7 @@ pub fn open_window(
     then: impl FnOnce(&Entity<Workspace>, &mut Window, &mut App) + 'static,
 ) {
     let options = WindowOptions {
+        titlebar: Some(TitleBar::title_bar_options()),
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
         window_min_size: Some(size(px(540.), px(320.))),
@@ -790,19 +827,12 @@ impl Workspace {
         }))
     }
 
-    fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let button = |id: &'static str, icon: Lucide, label: &'static str| {
             Button::new(id).ghost().small().icon(icon).label(label)
         };
-        line()
-            .flex_none()
+        let buttons = line()
             .gap_1()
-            .h(px(34.))
-            .px_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().sidebar)
-            .text_color(cx.theme().sidebar_foreground)
             .child(button("overview", Lucide::Cable, "Tunnels").on_click(
                 cx.listener(|this, _, window, cx| this.open_tunnels(window, cx)),
             ))
@@ -817,7 +847,8 @@ impl Workspace {
             }))
             .child(button("about", Lucide::Info, "About").on_click(|_, window, cx| {
                 dialogs::about::open(window, cx);
-            }))
+            }));
+        title_bar(buttons, window, cx)
     }
 
     fn render_servers(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -958,7 +989,12 @@ impl Workspace {
         let folder = view.and_then(|v| v.files.as_ref()).and_then(|files| files.read(cx).progress());
         let left = match (&self.notice, view.map(|v| &v.status)) {
             (_, Some(Status::Connected { .. })) if folder.as_ref().is_some_and(|(busy, _)| *busy) => {
-                line().children(folder.map(|(_, text)| text))
+                let files = view.and_then(|v| v.files.clone()).filter(|files| files.read(cx).can_stay());
+                line().gap_1().children(folder.map(|(_, text)| text)).children(files.map(|files| {
+                    Button::new("stay").xsmall().ghost().icon(IconName::Close).tooltip("Stop").on_click(move |_, _, cx| {
+                        files.update(cx, |files, cx| files.stay(cx));
+                    })
+                }))
             }
             (Some((text, _)), _) => line()
                 .gap_1()
@@ -1392,11 +1428,12 @@ fn new_folder(parent: &str, window: &mut Window, cx: &mut App) {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(unlock) = &self.unlock {
             let theme = cx.theme();
             let page = div().size_full().bg(theme.background).text_color(theme.foreground);
-            return page.child(unlock.clone()).into_any_element();
+            let page = page.flex().flex_col().child(title_bar(div(), window, cx));
+            return page.child(div().flex_1().min_h_0().child(unlock.clone())).into_any_element();
         }
         let content = div().flex_1().min_h_0().map(|area| match self.tabs.get(self.active) {
             Some(OpenTab::Terminal { view, .. }) => area.child(view.clone()),
@@ -1417,7 +1454,7 @@ impl Render for Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.render_bar(cx))
+            .child(self.render_bar(window, cx))
             .child(self.render_tabs(cx))
             .child(content)
             .children(panel)

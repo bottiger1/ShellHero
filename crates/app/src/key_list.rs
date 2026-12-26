@@ -61,7 +61,7 @@ fn rows(store: &Store) -> Vec<Row> {
             |c| matches!(c, KeyChoice::Stored(id) if *id == key.id),
         ),
         kind: key.kind().into(),
-        public: key.public.clone(),
+        public: key.public_line(),
         fingerprint: key.fingerprint(),
         place: Place::Stored(key.clone()),
     });

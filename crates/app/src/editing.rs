@@ -5,7 +5,7 @@ use std::{
     time::SystemTime,
 };
 
-use sshtabs_core::ssh::sftp::{RemotePath, Stamp};
+use sshtabs_core::ssh::sftp::{Pace, RemotePath, Stamp};
 
 /// Tells one version of the copy on this PC from another.
 pub type Version = (SystemTime, u64);
@@ -36,6 +36,11 @@ pub struct Edit {
     pub server: Option<Stamp>,
     pub state: State,
     pub uploaded: bool,
+    /// Bytes on their way, and all of them.
+    pub done: (u64, u64),
+    pub pace: Pace,
+    /// The user does not want to wait for it.
+    pub stopped: bool,
     /// The version on the server.
     sent: Option<Version>,
     /// The last one that was tried.
@@ -46,7 +51,7 @@ pub struct Edit {
 
 impl Edit {
     pub fn new(ticket: u64, name: String, remote: RemotePath, local: PathBuf) -> Self {
-        Self { ticket, name, remote, local, server: None, state: State::Opening, uploaded: false, sent: None, tried: None, seen: None }
+        Self { ticket, name, remote, local, server: None, state: State::Opening, uploaded: false, done: (0, 0), pace: Pace::default(), stopped: false, sent: None, tried: None, seen: None }
     }
 
     pub fn opened(&mut self, server: Stamp, now: Option<Version>) {
@@ -71,6 +76,7 @@ impl Edit {
 
     pub fn uploading(&mut self, version: Version, ticket: u64) {
         (self.state, self.tried, self.ticket) = (State::Uploading(version), Some(version), ticket);
+        (self.done, self.pace) = ((0, 0), Pace::default());
     }
 
     pub fn uploaded(&mut self, server: Stamp) {

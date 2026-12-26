@@ -86,6 +86,9 @@ fn main() {
         gpui_kit::init(cx);
         workspace::init(cx);
         cx.set_global(Shared { store, runtime: handle, zoom: 0. });
+        let limit = |cx: &mut App| sshtabs_core::ssh::sftp::limit_all(u64::from(Shared::settings(cx).speed_limit) << 10);
+        limit(cx);
+        cx.observe_global::<Shared>(limit).detach();
         workspace::open_window(Bounds::centered(None, workspace::WINDOW, cx), None, cx, |workspace, window, cx| {
             workspace.update(cx, |workspace, cx| workspace.restore(window, cx));
             if !Shared::settings(cx).import_offered {

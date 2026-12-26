@@ -98,7 +98,7 @@ impl TestServer {
         let (seen2, connections2) = (seen.clone(), connections.clone());
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                let peer = Peer { setup: setup.clone(), seen: seen2.clone(), step: 0, forwards: Vec::new(), shell: None, opened: None };
+                let peer = Peer { setup: setup.clone(), seen: seen2.clone(), step: 0, forwards: Vec::new(), shell: None, opened: None, script: None };
                 let config = config.clone();
                 // Goes through a pipe so a test can cut the connection.
                 connections2.lock().unwrap().spawn(async move {
@@ -131,6 +131,8 @@ struct Peer {
     shell: Option<ChannelId>,
     /// The latest session, until it is known what it is for.
     opened: Option<Channel<server::Msg>>,
+    /// For the shell of another program.
+    script: Option<(ChannelId, String)>,
 }
 
 impl Peer {
@@ -218,11 +220,34 @@ impl server::Handler for Peer {
         Ok(())
     }
 
+    async fn exec_request(&mut self, channel: ChannelId, command: &[u8], session: &mut server::Session) -> Result<(), Self::Error> {
+        if command != b"sh" || self.setup.files.as_ref().is_none_or(|f| f.no_shell) {
+            return session.channel_failure(channel);
+        }
+        self.opened = None;
+        self.script = Some((channel, String::new()));
+        session.channel_success(channel)
+    }
+
+    async fn channel_eof(&mut self, channel: ChannelId, session: &mut server::Session) -> Result<(), Self::Error> {
+        if let Some((_, script)) = self.script.take_if(|(c, _)| *c == channel) {
+            let text = file_server::times(&self.setup.files.as_ref().expect("checked before").root, &script);
+            session.exit_status_request(channel, if text.is_some() { 0 } else { 3 })?;
+            session.data(channel, text.unwrap_or_default().into_bytes())?;
+            session.close(channel)?;
+        }
+        Ok(())
+    }
+
     async fn window_change_request(&mut self, channel: ChannelId, cols: u32, rows: u32, _: u32, _: u32, session: &mut server::Session) -> Result<(), Self::Error> {
         session.data(channel, format!("resized {cols}x{rows}\r\n").into_bytes())
     }
 
     async fn data(&mut self, channel: ChannelId, data: &[u8], session: &mut server::Session) -> Result<(), Self::Error> {
+        if let Some((_, script)) = self.script.as_mut().filter(|(c, _)| *c == channel) {
+            script.push_str(&String::from_utf8_lossy(data));
+            return Ok(());
+        }
         // Called for tunnel channels too, which `carry` already looks after.
         if self.shell != Some(channel) || self.setup.shell == Shell::Quiet {
             return Ok(());

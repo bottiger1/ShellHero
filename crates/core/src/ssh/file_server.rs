@@ -26,6 +26,11 @@ pub struct Setup {
     pub endless: bool,
     /// How long each read and write takes.
     pub slow: Duration,
+    /// How long removing a file takes.
+    pub slow_delete: Duration,
+    /// Only files, no commands.
+    #[allow(dead_code, reason = "the demo always has one")]
+    pub no_shell: bool,
     pub posix_rename: bool,
 }
 
@@ -73,6 +78,21 @@ fn tidy(path: &str) -> String {
         }
     }
     format!("/{}", parts.join("/"))
+}
+
+/// What a shell would print for the script that asks when files were made.
+pub fn times(root: &std::path::Path, script: &str) -> Option<String> {
+    let folder = script.strip_prefix("cd '")?.split_once("' || exit 3\n")?.0.replace(r"'\''", "'");
+    let since = |time: std::io::Result<std::time::SystemTime>| {
+        time.ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+    };
+    let mut text = String::from("Welcome!\n1 1 .\n");
+    for entry in fs::read_dir(root.join(folder.trim_start_matches('/'))).ok()?.flatten() {
+        let m = entry.metadata().ok()?;
+        let (made, changed) = (since(m.created())?, since(m.modified())?);
+        text += &format!("{made} {changed} ./{}\n", entry.file_name().to_string_lossy());
+    }
+    Some(text)
 }
 
 impl FileServer {
@@ -248,6 +268,7 @@ impl Handler for FileServer {
             self.setup.links.remove(i);
             return Ok(ok(id));
         }
+        tokio::time::sleep(self.setup.slow_delete).await;
         fs::remove_file(self.local(&path)).map_err(failed)?;
         Ok(ok(id))
     }

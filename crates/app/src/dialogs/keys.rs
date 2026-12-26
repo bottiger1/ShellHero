@@ -61,7 +61,7 @@ pub fn sentence(e: &dyn std::fmt::Display) -> String {
 }
 
 enum Source {
-    New { rsa: bool, comment: Entity<InputState> },
+    New { rsa: bool },
     File { path: Entity<InputState>, passphrase: Entity<InputState> },
 }
 
@@ -77,7 +77,7 @@ struct KeyForm {
 }
 
 pub fn generate(window: &mut Window, cx: &mut App) {
-    let source = Source::New { rsa: false, comment: text("", "Optional, such as your PC's name", window, cx) };
+    let source = Source::New { rsa: false };
     open("New key", "key", source, false, None, window, cx);
 }
 
@@ -116,10 +116,10 @@ impl KeyForm {
         }
         let mut file = None;
         let make: Box<dyn FnOnce() -> Result<KeyPair, KeyError> + Send> = match &self.source {
-            Source::New { rsa, comment } => {
+            Source::New { rsa } => {
                 let kind = if *rsa { KeyKind::Rsa4096 } else { KeyKind::Ed25519 };
-                let comment = value(comment, cx);
-                Box::new(move || keys::generate(kind, &comment, None))
+                // It goes by its name, which can change.
+                Box::new(move || keys::generate(kind, "", None))
             }
             Source::File { path, passphrase } => {
                 let path = PathBuf::from(value(path, cx).trim_matches('"'));
@@ -180,20 +180,19 @@ impl Render for KeyForm {
             .child(row("Name", small(&self.name)))
             .when(used && !self.busy, |form| form.child(row("", problem(TAKEN, cx))));
         let (form, ok) = match &self.source {
-            Source::New { rsa, comment } => (
+            Source::New { rsa } => (
                 form.child(row(
                     "Type",
                     choices("kind", &["Ed25519", "RSA 4096"], usize::from(*rsa), move |i, _, cx| {
                         this.update(cx, |this, cx| {
-                            if let Source::New { rsa, .. } = &mut this.source {
+                            if let Source::New { rsa } = &mut this.source {
                                 *rsa = i == 1;
                             }
                             cx.notify();
                         });
                     }),
                 ))
-                .child(row("", hint("Ed25519 is best. Use RSA only for old servers that need it.", cx)))
-                .child(row("Comment", small(comment))),
+                .child(row("", hint("Ed25519 is best. Use RSA only for old servers that need it.", cx))),
                 "Create",
             ),
             Source::File { path, passphrase } => (

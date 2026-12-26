@@ -170,6 +170,7 @@ pub enum FileColumn {
     Permissions,
     Owner,
     Modified,
+    Created,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +238,8 @@ pub struct Settings {
     pub import_offered: bool,
     /// The program that opens files of a server.
     pub editor: Option<PathBuf>,
+    /// For everything that is copied together, in KB per second. Zero is no limit.
+    pub speed_limit: u32,
     /// Folders to come back to on any server.
     pub bookmarks: Vec<String>,
     pub file_list: FileList,
@@ -268,6 +271,7 @@ impl Default for Settings {
             frame_limits: Limits::default(),
             import_offered: false,
             editor: None,
+            speed_limit: 0,
             bookmarks: Vec::new(),
             file_list: FileList::default(),
             collapsed: Vec::new(),

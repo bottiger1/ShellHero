@@ -29,7 +29,7 @@ use gpui_kit::{
     canvas, div, point, prelude::*, px, uniform_list,
 };
 use sshtabs_core::{
-    ssh::sftp::{self, Ask, Job, Kind, Listing, RemotePath, Saved, Source, State, Told},
+    ssh::sftp::{self, Ask, Job, Kind, Listing, Pace, RemotePath, Saved, Source, State, Task as Work, Told},
     store::{FileColumn, FileList, new_id},
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -38,7 +38,7 @@ use crate::{
     dialogs::{self, column, hint, line, problem},
     drag_out,
     editing::{self, Edit, version},
-    file_list::{COLUMNS, Cache, GAP, NARROWEST, age, extension, fit, label, sort, steps},
+    file_list::{COLUMNS, Cache, GAP, NARROWEST, age, extension, fit, label, left, sort, steps},
     platform::local_time,
     shared::{self, Shared},
 };
@@ -59,6 +59,18 @@ fn size(bytes: u64) -> String {
     let name = ["bytes", "KB", "MB", "GB", "TB"][unit];
     if unit == 0 { format!("{bytes} {name}") } else { format!("{value:.1} {name}") }
 }
+
+/// Such as "500 KB/s". Zero is no limit.
+fn speed(limit: u64) -> String {
+    match limit {
+        0 => "No limit".into(),
+        _ if limit.is_multiple_of(1 << 20) => format!("{} MB/s", limit >> 20),
+        _ => format!("{} KB/s", limit >> 10),
+    }
+}
+
+/// Speed limits to choose from.
+const LIMITS: [u64; 7] = [0, 100 << 10, 500 << 10, 1 << 20, 2 << 20, 5 << 20, 10 << 20];
 
 fn items(n: usize, one: &str) -> String {
     if n == 1 { one.to_owned() } else { format!("{n} items") }
@@ -106,6 +118,8 @@ pub struct FilesView {
     waiting: Option<(u64, RemotePath)>,
     /// The folder shown is the one being waited for.
     again: bool,
+    /// Whether the server was asked when the files in the folder shown were made.
+    asked_created: bool,
     /// Folders that were open before. The one shown is not in it.
     cache: Cache,
     /// Where to start, in a tab that is opened again.
@@ -162,6 +176,7 @@ impl FilesView {
             listing: None,
             waiting: None,
             again: false,
+            asked_created: false,
             cache: Cache::default(),
             first: None,
             unsaved: false,
@@ -188,7 +203,10 @@ impl FilesView {
             window: window.window_handle(),
             _typed: typed,
             // Bookmarks, the order and the columns, which another tab can change.
-            _settings: cx.observe_global::<Shared>(|_, cx| cx.notify()),
+            _settings: cx.observe_global::<Shared>(|this, cx| {
+                this.ask_created(cx);
+                cx.notify();
+            }),
             _receive: Task::ready(()),
             _watch: Task::ready(()),
             _remember: Task::ready(()),
@@ -244,16 +262,22 @@ impl FilesView {
 
     /// What closing would end, if anything.
     pub fn warning(&self) -> Option<String> {
+        let deleting = self.asks.is_some() && self.jobs.iter().any(|j| !j.state.ended() && j.task == Work::Delete);
         let copying = self.asks.is_some()
-            && (self.jobs.iter().any(|j| !j.state.ended())
+            && (self.jobs.iter().any(|j| !j.state.ended() && j.task != Work::Delete)
                 || self.dragged.iter().any(|d| d.load(Ordering::Relaxed))
                 || self.edits.iter().any(|e| matches!(e.state, editing::State::Uploading(_))));
         let names = |unsent: bool| {
             let names: Vec<_> = self.edits.iter().filter(|e| e.is_unsent() == unsent).map(|e| e.name.as_str()).collect();
             names.first().map(|first| items(names.len(), first))
         };
-        if copying {
-            Some("Files are still being copied. Closing stops that.".into())
+        if copying || deleting {
+            let what = match (copying, deleting) {
+                (true, true) => "copied and deleted",
+                (true, false) => "copied",
+                _ => "deleted",
+            };
+            Some(format!("Files are still being {what}. Closing stops that."))
         } else if let Some(names) = names(true) {
             Some(format!("Changes to {names} were not uploaded."))
         } else {
@@ -317,11 +341,15 @@ impl FilesView {
                 let Some((_, asked)) = self.waiting.take_if(|(t, _)| *t == ticket) else { return };
                 let back = self.back.take();
                 match result {
-                    Ok(listing) => {
+                    Ok(mut listing) => {
                         self.cache.leads(asked.clone(), &listing.path);
                         // This one is newer.
-                        self.cache.take(&listing.path);
+                        if let Some(old) = self.cache.take(&listing.path) {
+                            listing.keep_times(&old);
+                        }
                         self.show(listing);
+                        self.asked_created = false;
+                        self.ask_created(cx);
                         self.remember(cx);
                     }
                     // The folder of the last time may be gone, and the user's own does not have to exist.
@@ -340,6 +368,17 @@ impl FilesView {
                         }
                     }
                 }
+            }
+            Told::Created { path, times } => {
+                if let Some(listing) = self.listing.as_mut().filter(|l| l.path == path) {
+                    listing.add_times(times);
+                    if self.order.0 == FileColumn::Created {
+                        sort(&mut listing.entries, self.order.0, self.order.1);
+                    }
+                }
+            }
+            Told::Editing { ticket, done, total, pace } => {
+                self.edits.iter_mut().filter(|e| e.ticket == ticket).for_each(|e| (e.done, e.pace) = ((done, total), pace));
             }
             Told::Changed(result) => {
                 if let Err(e) = result {
@@ -360,6 +399,31 @@ impl FilesView {
         if let Some(asks) = &self.asks {
             let _ = asks.send(ask);
         }
+    }
+
+    /// Asks when the files were made, once for each time the folder is read and only if it shows.
+    fn ask_created(&mut self, cx: &App) {
+        let list = &Shared::settings(cx).file_list;
+        let wanted = !list.hidden.contains(&FileColumn::Created) || list.sort == FileColumn::Created;
+        if let Some(listing) = &self.listing
+            && wanted
+            && self.waiting.is_none()
+            && !std::mem::replace(&mut self.asked_created, true)
+        {
+            self.ask(Ask::Created(listing.path.clone()));
+        }
+    }
+
+    /// Whether there is something to stay with instead of the folder being read.
+    pub fn can_stay(&self) -> bool {
+        self.waiting.is_some() && self.listing.is_some()
+    }
+
+    /// Stays with what is shown.
+    pub fn stay(&mut self, cx: &mut Context<Self>) {
+        self.ask(Ask::StopList);
+        (self.waiting, self.back) = (None, None);
+        cx.notify();
     }
 
     pub fn go(&mut self, path: RemotePath, cx: &mut Context<Self>) {
@@ -387,6 +451,9 @@ impl FilesView {
     }
 
     fn show(&mut self, mut listing: Listing) {
+        if let Some(old) = self.listing.as_ref().filter(|l| l.path == listing.path) {
+            listing.keep_times(old);
+        }
         sort(&mut listing.entries, self.order.0, self.order.1);
         if self.listing.as_ref().is_none_or(|l| l.path != listing.path) {
             self.scroll = UniformListScrollHandle::new();
@@ -484,7 +551,9 @@ impl FilesView {
             Err(e) => {
                 let edit = self.edits.remove(i);
                 forget(&edit);
-                window.push_notification(Notification::error(format!("{}: {e}", edit.name)), cx);
+                if !edit.stopped {
+                    window.push_notification(Notification::error(format!("{}: {e}", edit.name)), cx);
+                }
             }
         }
     }
@@ -839,7 +908,7 @@ impl FilesView {
     fn sort_by(&self, column: FileColumn, cx: &mut Context<Self>) {
         self.change_list(cx, |list| {
             // The largest and the newest are what one looks for.
-            let first = matches!(column, FileColumn::Size | FileColumn::Modified);
+            let first = matches!(column, FileColumn::Size | FileColumn::Modified | FileColumn::Created);
             list.descending = if list.sort == column { !list.descending } else { first };
             list.sort = column;
         });
@@ -1055,6 +1124,7 @@ impl FilesView {
                 FileColumn::Permissions => entry.permissions.clone().into(),
                 FileColumn::Owner => entry.owner.clone().into(),
                 FileColumn::Modified => entry.modified.and_then(local_time).unwrap_or_default().into(),
+                FileColumn::Created => entry.created.and_then(local_time).unwrap_or_default().into(),
             };
             let cell = div().w(px(width)).flex_none().truncate().child(text);
             row.child(cell.when(column == FileColumn::Size, |cell| cell.text_right()))
@@ -1110,18 +1180,25 @@ impl FilesView {
 
     fn render_job(&self, job: &Job, cx: &mut Context<Self>) -> Div {
         let id = job.id;
+        let limit = self.render_limit(job, cx);
         let button = |name: &'static str, label: &'static str| Button::new((name, id as usize)).xsmall().outline().label(label);
         let ask = |ask: fn(u64) -> Ask| cx.listener(move |this, _, _, _| this.ask(ask(id)));
         let stop = button("stop", "Stop").on_click(ask(Ask::Stop));
+        let copies = job.task != Work::Delete;
+        let pause = job.paused;
+        let hold = button("pause", if pause { "Resume" } else { "Pause" })
+            .on_click(cx.listener(move |this, _, _, _| this.ask(Ask::Pause { id, pause: !pause })));
         let state = line().flex_1().min_w_0();
         let state = match &job.state {
-            State::Waiting => state.child(div().flex_1().child(hint("Waiting", cx))).child(stop),
+            State::Waiting => state
+                .child(div().flex_1().child(hint(if pause { "Paused" } else { "Waiting" }, cx)))
+                .when(copies, |state| state.child(limit).child(hold))
+                .child(stop),
             State::Running => {
-                // Counting the files of a large folder takes a moment.
-                let part = if job.total == 0 { 0. } else { job.done as f32 / job.total as f32 };
+                let id = ("progress", id as usize);
                 state
-                    .child(div().flex_1().min_w_0().child(Progress::new(("progress", id as usize)).value(part.min(1.) * 100.)))
-                    .child(hint(format!("{} of {}", size(job.done), size(job.total)), cx).w(px(170.)).flex_none())
+                    .child(self.render_progress(id, (job.done, job.total), job.pace, copies, pause, cx))
+                    .when(copies, |state| state.child(limit).child(hold))
                     .child(stop)
             }
             State::Exists(names) => {
@@ -1135,16 +1212,93 @@ impl FilesView {
             }
             State::Done { left_out: 0 } => state.child(hint(format!("Done, {}", size(job.done)), cx)),
             State::Done { left_out } => state.child(hint(format!("Done, without {}", items(*left_out, "1 link or device")), cx)),
+            State::Stopped if !copies => state.child(hint(format!("Stopped, {} deleted", job.done), cx)),
             State::Stopped => state.child(hint("Stopped", cx)),
             State::Failed(why) => state.child(problem(why.clone(), cx).min_w_0()),
         };
-        let icon = if job.upload { Lucide::ArrowUp } else { Lucide::ArrowDown };
+        let icon = match job.task {
+            Work::Upload => Lucide::ArrowUp,
+            Work::Download => Lucide::ArrowDown,
+            Work::Delete => Lucide::Trash,
+        };
         line()
             .min_h(px(28.))
             .gap_3()
             .child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
-            .child(div().w(px(220.)).flex_none().truncate().child(job.name.clone()))
+            .child(div().w(self.name_width()).flex_none().truncate().child(job.name.clone()))
             .child(state)
+    }
+
+    /// A bar, and how much and how fast as far as there is room.
+    fn render_progress(
+        &self,
+        id: (&'static str, usize),
+        (done, total): (u64, u64),
+        pace: Pace,
+        bytes: bool,
+        paused: bool,
+        cx: &App,
+    ) -> Div {
+        let count = |n: u64| if bytes { size(n) } else { n.to_string() };
+        // Counting the files of a large folder takes a moment.
+        let part = if total == 0 { 0. } else { done as f32 / total as f32 };
+        let speed = if bytes && pace.speed > 0 { format!("{}/s", size(pace.speed)) } else { String::new() };
+        let time = if paused { "Paused".into() } else { pace.left.map(left).unwrap_or_default() };
+        let cell = |text: String, width: f32| hint(text, cx).w(px(width)).flex_none().truncate();
+        line()
+            .flex_1()
+            .min_w_0()
+            .gap_3()
+            .relative()
+            .map(|line| match self.is_wide() {
+                true => line
+                    .child(div().flex_1().min_w_0().child(Progress::new(id).value(part.min(1.) * 100.)))
+                    .child(cell(format!("{} of {}", count(done), count(total)), 150.)),
+                // Above the numbers.
+                false => line
+                    .h(px(34.))
+                    .pt(px(8.))
+                    .child(div().absolute().top_0().left_0().right_0().child(Progress::new(id).value(part.min(1.) * 100.)))
+                    .child(div().flex_1()),
+            })
+            .when(bytes, |line| line.child(cell(speed, 75.)))
+            .child(cell(time, 85.))
+    }
+
+    /// Whether there is room for everything beside each other.
+    fn is_wide(&self) -> bool {
+        self.width >= px(860.)
+    }
+
+    fn name_width(&self) -> Pixels {
+        px(if self.is_wide() { 220. } else { 100. })
+    }
+
+    /// To choose how fast something is copied.
+    fn render_limit(&self, job: &Job, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (this, id, now) = (cx.entity(), job.id, job.limit);
+        Button::new(("limit", id as usize)).xsmall().ghost().label(speed(now)).tooltip("Speed limit").dropdown_caret(true).dropdown_menu(
+            move |menu, _, _| {
+                let other = this.clone();
+                LIMITS
+                    .into_iter()
+                    .fold(menu, |menu, limit| {
+                        let this = this.clone();
+                        menu.item(PopupMenuItem::new(speed(limit)).checked(limit == now).on_click(move |_, _, cx| {
+                            this.read(cx).ask(Ask::Limit { id, limit });
+                        }))
+                    })
+                    .item(PopupMenuItem::new("Other...").on_click(move |_, window, cx| {
+                        let (this, now) = (other.clone(), if now == 0 { String::new() } else { (now >> 10).to_string() });
+                        dialogs::ask_text("Speed limit", "Set", "KB per second", &now, window, cx, move |text, window, cx| {
+                            let limit = dialogs::settings::speed_limit(text)?;
+                            this.read(cx).ask(Ask::Limit { id, limit: u64::from(limit) << 10 });
+                            window.close_dialog(cx);
+                            Ok(())
+                        });
+                    }))
+            },
+        )
     }
 
     fn render_edit(&self, i: usize, edit: &Edit, cx: &mut Context<Self>) -> Div {
@@ -1158,8 +1312,17 @@ impl FilesView {
         };
         let state = line().flex_1().min_w_0();
         let state = match &edit.state {
-            editing::State::Opening => state.child(hint("Opening", cx).flex_1()),
-            editing::State::Uploading(_) => state.child(hint("Uploading", cx).flex_1()),
+            editing::State::Opening | editing::State::Uploading(_) => {
+                let ((done, total), ticket, local) = (edit.done, edit.ticket, edit.local.clone());
+                let text = if edit.state == editing::State::Opening { "Opening" } else { "Uploading" };
+                state
+                    .child(hint(text, cx).w(px(70.)).flex_none())
+                    .child(self.render_progress(("edit-progress", i), (done, total), edit.pace, true, false, cx))
+                    .child(button("stop-edit", "Stop").on_click(cx.listener(move |this, _, _, _| {
+                        this.edits.iter_mut().filter(|e| e.local == local).for_each(|e| e.stopped = true);
+                        this.ask(Ask::StopEdit(ticket));
+                    })))
+            }
             editing::State::Open => {
                 let text = match (edit.is_unsent(), edit.uploaded) {
                     (true, _) => "Changed",
@@ -1193,7 +1356,7 @@ impl FilesView {
             .min_h(px(28.))
             .gap_3()
             .child(Icon::new(Lucide::Pencil).small().text_color(cx.theme().muted_foreground))
-            .child(div().w(px(220.)).flex_none().truncate().child(edit.name.clone()))
+            .child(div().w(self.name_width()).flex_none().truncate().child(edit.name.clone()))
             .child(state.child(done.on_click(cx.listener(move |this, _, window, cx| this.stop_editing(&local, window, cx)))))
     }
 

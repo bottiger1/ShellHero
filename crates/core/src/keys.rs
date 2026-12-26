@@ -205,6 +205,15 @@ impl KeyPair {
         self.key.public_key().fingerprint(HashAlg::Sha256).to_string()
     }
 
+    /// Names it, unless it already has a comment.
+    pub fn named(mut self, name: &str) -> Self {
+        if self.comment.trim().is_empty() {
+            self.comment = name.into();
+            self.key.set_comment(name);
+        }
+        self
+    }
+
     pub fn comment(&self) -> &str {
         &self.comment
     }
