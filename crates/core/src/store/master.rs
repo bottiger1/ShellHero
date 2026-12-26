@@ -188,7 +188,8 @@ impl Master {
         Ok(Zeroizing::new(plain.as_slice().try_into().map_err(|_| MasterError::Damaged)?))
     }
 
-    pub fn check(&self, password: &str) -> Result<(), MasterError> {
+    /// Whether this is the password.
+    pub(super) fn check(&self, password: &str) -> Result<(), MasterError> {
         self.unwrap(password).map(drop)
     }
 

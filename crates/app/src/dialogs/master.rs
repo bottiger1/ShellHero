@@ -136,26 +136,82 @@ pub fn edit(window: &mut Window, cx: &mut App) {
     window.defer(cx, move |window, cx| first.update(cx, |input, cx| input.focus(window, cx)));
 }
 
+type Step = fn(&mut Store, &str) -> Result<(), MasterError>;
+
+/// Asks for the current master password before doing something that needs it.
+struct Confirm {
+    input: Entity<InputState>,
+    ok: &'static str,
+    step: Step,
+    error: Option<String>,
+}
+
+fn with_password(title: &'static str, ok: &'static str, step: Step, window: &mut Window, cx: &mut App) {
+    let input = secret("", window, cx);
+    let form = cx.new(|_| Confirm { input: input.clone(), ok, step, error: None });
+    super::show(title, 480., form, Confirm::run, window, cx);
+    window.defer(cx, move |window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+}
+
 pub fn remove(window: &mut Window, cx: &mut App) {
-    super::confirm(
-        "Remove the master password?",
-        "Saved passwords and keys will only open with your Windows account on this PC.",
-        "Remove",
-        window,
-        cx,
-        |_, cx| {
-            if let Err(e) = change(cx, Store::remove_master) {
-                crate::alert(&e, cx);
-            }
-        },
-    );
+    with_password("Remove the master password", "Remove", |store, password| store.remove_master(password), window, cx);
 }
 
 /// Chooses between always asking and only on another PC.
-pub fn ask_always(on: bool, cx: &mut App) {
-    if let Err(e) = change(cx, |store| store.set_ask_always(on)) {
-        crate::alert(&e, cx);
+pub fn ask_always(on: bool, window: &mut Window, cx: &mut App) {
+    if Shared::get(cx).store.master().is_some_and(|m| m.ask_always == on) {
+        return;
     }
+    if on {
+        with_password("Ask at every start", "Save", |store, password| store.set_ask_always(password, true), window, cx);
+    } else {
+        with_password("Ask only on another PC", "Save", |store, password| store.set_ask_always(password, false), window, cx);
+    }
+}
+
+impl Confirm {
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let password = typed(&self.input, cx);
+        let step = self.step;
+        match change(cx, |store| step(store, &password)) {
+            Ok(()) => window.close_dialog(cx),
+            Err(e) => self.error = Some(e),
+        }
+        cx.notify();
+    }
+}
+
+impl Render for Confirm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        column()
+            .child(row("Master password", Input::new(&self.input).mask_toggle()))
+            .children(self.error.clone().map(|e| problem(e, cx)))
+            .child(buttons().child(cancel()).child(
+                Button::new("ok").primary().label(self.ok).on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
+            ))
+    }
+}
+
+/// Offers to delete older files, which can be read without the new master password.
+fn offer_cleanup(window: &mut Window, cx: &mut App) {
+    let files = Shared::get(cx).store.older_copies(Store::old_dir().as_deref());
+    if files.is_empty() {
+        return;
+    }
+    let names: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
+    super::confirm(
+        "Delete older copies?",
+        format!("They may hold passwords without the master password. This cannot be undone.\n{}", names.join("\n")),
+        "Delete",
+        window,
+        cx,
+        move |_, cx| {
+            let failed: Vec<_> = files.iter().filter_map(|f| Some(format!("{}: {}", f.display(), std::fs::remove_file(f).err()?))).collect();
+            if !failed.is_empty() {
+                crate::alert(&failed.join("\n"), cx);
+            }
+        },
+    );
 }
 
 impl MasterForm {
@@ -167,15 +223,17 @@ impl MasterForm {
             Err("The two passwords are not the same.".into())
         } else {
             change(cx, |store| match (&current, store.master()) {
-                (Some(current), Some(master)) => {
-                    master.check(current)?;
-                    store.change_master(&new)
-                }
+                (Some(current), Some(_)) => store.change_master(current, &new),
                 _ => store.set_master(&new, always),
             })
         };
         match result {
-            Ok(()) => window.close_dialog(cx),
+            Ok(()) => {
+                window.close_dialog(cx);
+                if self.current.is_none() {
+                    window.defer(cx, offer_cleanup);
+                }
+            }
             Err(e) => self.error = Some(e),
         }
         cx.notify();

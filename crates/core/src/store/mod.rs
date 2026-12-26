@@ -515,18 +515,27 @@ impl Store {
         Ok(())
     }
 
-    pub fn change_master(&mut self, password: &str) -> Result<(), MasterError> {
+    /// This and what else weakens the protection needs the current password, so that an open window
+    /// is not enough.
+    pub fn change_master(&mut self, current: &str, password: &str) -> Result<(), MasterError> {
+        self.check_master(current)?;
         self.replace_backup = true;
         self.master.as_mut().map_or(Ok(()), |m| m.change(password))
     }
 
-    pub fn set_ask_always(&mut self, on: bool) -> Result<(), MasterError> {
+    fn check_master(&self, password: &str) -> Result<(), MasterError> {
+        self.master.as_ref().map_or(Ok(()), |m| m.check(password))
+    }
+
+    pub fn set_ask_always(&mut self, current: &str, on: bool) -> Result<(), MasterError> {
+        self.check_master(current)?;
         self.replace_backup = true;
         self.master.as_mut().map_or(Ok(()), |m| m.set_ask_always(on))
     }
 
     /// Goes back to Windows' own encryption.
-    pub fn remove_master(&mut self) -> Result<(), MasterError> {
+    pub fn remove_master(&mut self, current: &str) -> Result<(), MasterError> {
+        self.check_master(current)?;
         if self.is_locked() {
             return Err(MasterError::Failed);
         }
@@ -534,6 +543,17 @@ impl Store {
         self.seal_again()?;
         self.master = None;
         Ok(())
+    }
+
+    /// Older files that may hold secrets without the master password. `old` is [`Store::old_dir`].
+    pub fn older_copies(&self, old: Option<&Path>) -> Vec<PathBuf> {
+        let old = old.into_iter().flat_map(|dir| {
+            OLD_FILES[..2].iter().map(|name| dir.join(name)).flat_map(|file| [with_suffix(&file, ".bak"), file])
+        });
+        let mut files = vec![with_suffix(&self.dir.join(FILE), ".damaged")];
+        files.extend(old);
+        files.retain(|file| file.exists());
+        files
     }
 
     pub fn unlock(&mut self, password: &str) -> Result<(), MasterError> {

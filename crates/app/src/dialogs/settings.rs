@@ -327,8 +327,8 @@ impl Render for SettingsForm {
                         }),
                 ))
                 .children(master.map(|always| {
-                    row("Ask for it", choices("ask-master", &super::master::ASK, usize::from(!always), |i, _, cx| {
-                        super::master::ask_always(i == 0, cx);
+                    row("Ask for it", choices("ask-master", &super::master::ASK, usize::from(!always), |i, window, cx| {
+                        super::master::ask_always(i == 0, window, cx);
                     }))
                 }))
             }

@@ -67,12 +67,14 @@ fn master_password() {
     again.unlock(PASSWORD).unwrap();
     assert_eq!(plain(&again), expected);
     assert_eq!(again.keys[0].open().unwrap().fingerprint(), pair.fingerprint());
-    again.set_ask_always(false).unwrap();
+    assert!(matches!(again.set_ask_always("wrong horse", false), Err(MasterError::Wrong)));
+    again.set_ask_always(PASSWORD, false).unwrap();
     again.save().unwrap();
     assert!(Store::open(dir.path()).unwrap().unlock_remembered());
 
     // Changing it keeps the secrets, and the old one no longer works.
-    again.change_master("battery staple").unwrap();
+    assert!(matches!(again.change_master("wrong horse", "battery staple"), Err(MasterError::Wrong)));
+    again.change_master(PASSWORD, "battery staple").unwrap();
     again.save().unwrap();
     let mut other = Store::open(dir.path()).unwrap();
     assert!(other.unlock(PASSWORD).is_err());
@@ -89,7 +91,9 @@ fn master_password() {
 
     // Without it everything is Windows' again. What a tab still holds can be read until the end.
     let held = other.servers[0].password.clone().unwrap();
-    other.remove_master().unwrap();
+    assert!(matches!(other.remove_master(PASSWORD), Err(MasterError::Wrong)));
+    assert!(other.master().is_some() && secret("x").unwrap().needs_master());
+    other.remove_master("battery staple").unwrap();
     other.save().unwrap();
     assert!(!all(&other).iter().any(Secret::needs_master) && plain(&other) == expected);
     assert_eq!(*held.reveal().unwrap(), "one");
@@ -98,6 +102,16 @@ fn master_password() {
     other.servers[0].password = Some(held);
     other.save().unwrap();
     assert!(!other.servers[0].password.as_ref().unwrap().needs_master() && plain(&other) == expected);
+
+    // Older files with secrets are found, others are not.
+    let old = tempfile::tempdir().unwrap();
+    assert!(other.older_copies(Some(old.path())).is_empty());
+    for name in ["servers.json", "settings.json.bak", "themes.json"] {
+        std::fs::write(old.path().join(name), "{}").unwrap();
+    }
+    std::fs::write(dir.path().join("SshTabs.json.damaged"), "{").unwrap();
+    assert_eq!(other.older_copies(Some(old.path())).len(), 3);
+    assert_eq!(other.older_copies(None).len(), 1);
 
     // Forgotten: the servers stay, their secrets do not.
     other.set_master(PASSWORD, true).unwrap();
