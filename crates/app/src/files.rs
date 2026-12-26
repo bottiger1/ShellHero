@@ -404,7 +404,7 @@ impl FilesView {
     /// Asks when the files were made, once for each time the folder is read and only if it shows.
     fn ask_created(&mut self, cx: &App) {
         let list = &Shared::settings(cx).file_list;
-        let wanted = !list.hidden.contains(&FileColumn::Created) || list.sort == FileColumn::Created;
+        let wanted = list.shows(FileColumn::Created);
         if let Some(listing) = &self.listing
             && wanted
             && self.waiting.is_none()
@@ -911,11 +911,15 @@ impl FilesView {
             let first = matches!(column, FileColumn::Size | FileColumn::Modified | FileColumn::Created);
             list.descending = if list.sort == column { !list.descending } else { first };
             list.sort = column;
+            if column == FileColumn::Created {
+                list.show(column, true);
+            }
         });
     }
 
     fn list_menu(this: &Entity<Self>, menu: PopupMenu, cx: &App) -> PopupMenu {
         let list = &Shared::settings(cx).file_list;
+        let label = |column| if column == FileColumn::Created { "Created (slow)" } else { label(column) };
         let menu = [FileColumn::Name].into_iter().chain(COLUMNS).fold(menu.label("Sort by"), |menu, column| {
             let this = this.clone();
             menu.item(PopupMenuItem::new(label(column)).checked(list.sort == column).on_click(move |_, _, cx| {
@@ -923,15 +927,10 @@ impl FilesView {
             }))
         });
         COLUMNS.into_iter().fold(menu.separator().label("Columns"), |menu, column| {
-            let (this, shown) = (this.clone(), !list.hidden.contains(&column));
+            let (this, shown) = (this.clone(), list.shows(column));
             menu.item(PopupMenuItem::new(label(column)).checked(shown).on_click(move |_, _, cx| {
                 this.update(cx, |this, cx| {
-                    this.change_list(cx, |list| {
-                        list.hidden.retain(|c| *c != column);
-                        if shown {
-                            list.hidden.push(column);
-                        }
-                    });
+                    this.change_list(cx, |list| list.show(column, !shown));
                 });
             }))
         })

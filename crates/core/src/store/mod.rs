@@ -202,14 +202,37 @@ pub struct SavedTab {
 pub struct FileList {
     pub sort: FileColumn,
     pub descending: bool,
+    /// Of the columns that are there at first.
     pub hidden: Vec<FileColumn>,
+    /// This one is only there when asked for, because finding it out is slow.
+    pub created: bool,
     /// Only of columns that were resized.
     pub widths: BTreeMap<FileColumn, f32>,
 }
 
 impl Default for FileList {
     fn default() -> Self {
-        Self { sort: FileColumn::Name, descending: false, hidden: vec![FileColumn::Extension], widths: BTreeMap::new() }
+        Self { sort: FileColumn::Name, descending: false, hidden: vec![FileColumn::Extension], created: false, widths: BTreeMap::new() }
+    }
+}
+
+impl FileList {
+    pub fn shows(&self, column: FileColumn) -> bool {
+        if column == FileColumn::Created { self.created } else { !self.hidden.contains(&column) }
+    }
+
+    pub fn show(&mut self, column: FileColumn, on: bool) {
+        if column == FileColumn::Created {
+            self.created = on;
+            if !on && self.sort == column {
+                (self.sort, self.descending) = (FileColumn::Name, false);
+            }
+            return;
+        }
+        self.hidden.retain(|c| *c != column);
+        if !on {
+            self.hidden.push(column);
+        }
     }
 }
 

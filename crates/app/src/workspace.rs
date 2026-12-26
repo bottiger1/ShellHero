@@ -833,6 +833,9 @@ impl Workspace {
         };
         let buttons = line()
             .gap_1()
+            // Windows moves the window with the rest of the bar, and would keep the clicks.
+            .id("bar-buttons")
+            .occlude()
             .child(button("overview", Lucide::Cable, "Tunnels").on_click(
                 cx.listener(|this, _, window, cx| this.open_tunnels(window, cx)),
             ))

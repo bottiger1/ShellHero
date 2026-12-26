@@ -51,7 +51,7 @@ pub fn width(column: FileColumn, list: &FileList) -> f32 {
 /// The columns to draw with their widths, and how much room the name has to spare.
 /// Some are left out where the name would have too little.
 pub fn fit(list: &FileList, room: f32) -> (Vec<(FileColumn, f32)>, f32) {
-    let mut shown: Vec<_> = COLUMNS.into_iter().filter(|c| !list.hidden.contains(c)).map(|c| (c, width(c, list))).collect();
+    let mut shown: Vec<_> = COLUMNS.into_iter().filter(|c| list.shows(*c)).map(|c| (c, width(c, list))).collect();
     let spare = |shown: &[(FileColumn, f32)]| room - NAME - shown.iter().map(|(_, w)| w + GAP).sum::<f32>();
     use FileColumn::*;
     for least in [Owner, Permissions, Created, Extension, Modified, Size] {
@@ -243,7 +243,13 @@ mod tests {
     fn a_narrow_window_leaves_columns_out() {
         let list = FileList::default();
         let names = |room| fit(&list, room).0.into_iter().map(|(c, _)| label(c)).collect::<Vec<_>>();
-        assert_eq!(names(1000.), ["Size", "Permissions", "Owner", "Modified", "Created"]);
+        assert_eq!(names(1000.), ["Size", "Permissions", "Owner", "Modified"]);
+        // Hiding it also ends sorting by it, which would need the same slow answer.
+        let mut with = FileList { sort: FileColumn::Created, ..list.clone() };
+        with.show(FileColumn::Created, true);
+        assert!(fit(&with, 1000.).0.iter().any(|(c, _)| *c == FileColumn::Created));
+        with.show(FileColumn::Created, false);
+        assert_eq!(with, list);
         assert_eq!(names(450.), ["Size", "Modified"]);
         assert_eq!(names(100.), [""; 0]);
         let list = FileList { hidden: vec![FileColumn::Size], widths: [(FileColumn::Owner, 1.)].into(), ..list };
