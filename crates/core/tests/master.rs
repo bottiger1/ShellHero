@@ -53,6 +53,8 @@ fn master_password() {
     assert_eq!(store.servers[1].password, Some(unreadable));
     assert_eq!(text(&store, "SshTabs.json"), text(&store, "SshTabs.json.bak"));
     assert!(!text(&store, "SshTabs.json").contains(PASSWORD));
+    assert!(matches!(store.set_master("another horse", false), Err(MasterError::AlreadySet)));
+    assert!(store.master().unwrap().ask_always && plain(&store) == expected);
     // An open tab may still have the old form.
     assert_eq!(*old.reveal().unwrap(), "one");
 

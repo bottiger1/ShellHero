@@ -174,7 +174,12 @@ impl Confirm {
         let password = typed(&self.input, cx);
         let step = self.step;
         match change(cx, |store| step(store, &password)) {
-            Ok(()) => window.close_dialog(cx),
+            Ok(()) => {
+                window.close_dialog(cx);
+                if Shared::get(cx).store.master().is_some_and(|m| m.ask_always) {
+                    window.defer(cx, offer_cleanup);
+                }
+            }
             Err(e) => self.error = Some(e),
         }
         cx.notify();
@@ -192,7 +197,7 @@ impl Render for Confirm {
     }
 }
 
-/// Offers to delete older files, which can be read without the new master password.
+/// Offers to delete older files, which can be read without the current master password.
 fn offer_cleanup(window: &mut Window, cx: &mut App) {
     let files = Shared::get(cx).store.older_copies(Store::old_dir().as_deref());
     if files.is_empty() {
@@ -201,7 +206,7 @@ fn offer_cleanup(window: &mut Window, cx: &mut App) {
     let names: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
     super::confirm(
         "Delete older copies?",
-        format!("They may hold passwords without the master password. This cannot be undone.\n{}", names.join("\n")),
+        format!("They may open without the current master password. This cannot be undone.\n{}", names.join("\n")),
         "Delete",
         window,
         cx,
@@ -230,9 +235,7 @@ impl MasterForm {
         match result {
             Ok(()) => {
                 window.close_dialog(cx);
-                if self.current.is_none() {
-                    window.defer(cx, offer_cleanup);
-                }
+                window.defer(cx, offer_cleanup);
             }
             Err(e) => self.error = Some(e),
         }

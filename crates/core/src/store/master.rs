@@ -94,6 +94,8 @@ pub enum MasterError {
     TooShort,
     #[error("What is saved about the master password is damaged.")]
     Damaged,
+    #[error("There is a master password already.")]
+    AlreadySet,
     #[error("The master password could not be set up.")]
     Failed,
 }

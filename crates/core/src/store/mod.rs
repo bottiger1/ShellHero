@@ -504,6 +504,9 @@ impl Store {
 
     /// Protects all saved secrets with a password.
     pub fn set_master(&mut self, password: &str, ask_always: bool) -> Result<(), MasterError> {
+        if self.master.is_some() {
+            return Err(MasterError::AlreadySet);
+        }
         let master = Master::create(password, ask_always)?;
         if let Err(e) = self.seal_again() {
             master::retire();
