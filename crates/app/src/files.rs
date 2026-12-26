@@ -38,12 +38,14 @@ use crate::{
     dialogs::{self, column, hint, line, problem},
     drag_out,
     editing::{self, Edit, version},
-    file_list::{COLUMNS, Cache, GAP, NARROWEST, extension, fit, label, sort, steps},
+    file_list::{COLUMNS, Cache, GAP, NARROWEST, age, extension, fit, label, sort, steps},
     platform::local_time,
     shared::{self, Shared},
 };
 
 const ROW: f32 = 28.;
+/// From when on the age of the folder shown is told.
+const OLD: Duration = Duration::from_secs(60);
 
 /// Such as "1.2 MB".
 fn size(bytes: u64) -> String {
@@ -102,6 +104,8 @@ pub struct FilesView {
     listing: Option<Listing>,
     /// The number of the listing being waited for.
     waiting: Option<(u64, RemotePath)>,
+    /// The folder shown is the one being waited for.
+    again: bool,
     /// Folders that were open before. The one shown is not in it.
     cache: Cache,
     /// Where to start, in a tab that is opened again.
@@ -133,6 +137,8 @@ pub struct FilesView {
     /// The path is a text field, not steps to click.
     typing: bool,
     steps: ScrollHandle,
+    /// Of the window, when it was last drawn.
+    width: Pixels,
     scroll: UniformListScrollHandle,
     /// Shared with the tab.
     focus: FocusHandle,
@@ -142,6 +148,7 @@ pub struct FilesView {
     _receive: Task<()>,
     _watch: Task<()>,
     _remember: Task<()>,
+    _older: Task<()>,
 }
 
 impl FilesView {
@@ -154,6 +161,7 @@ impl FilesView {
             problem: None,
             listing: None,
             waiting: None,
+            again: false,
             cache: Cache::default(),
             first: None,
             unsaved: false,
@@ -174,6 +182,7 @@ impl FilesView {
             path,
             typing: false,
             steps: ScrollHandle::new(),
+            width: px(0.),
             scroll: UniformListScrollHandle::new(),
             focus,
             window: window.window_handle(),
@@ -183,6 +192,23 @@ impl FilesView {
             _receive: Task::ready(()),
             _watch: Task::ready(()),
             _remember: Task::ready(()),
+            // The age of the folder shown, in the status line.
+            _older: cx.spawn(async move |this, cx| {
+                let mut said = None;
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    let told = this.update(cx, |this, cx| {
+                        let now = this.progress();
+                        if now != said {
+                            said = now;
+                            cx.notify();
+                        }
+                    });
+                    if told.is_err() {
+                        return;
+                    }
+                }
+            }),
         }
     }
 
@@ -344,20 +370,27 @@ impl FilesView {
         self.tickets += 1;
         self.waiting = Some((self.tickets, path.clone()));
         self.ask(Ask::List { path: path.clone(), ticket: self.tickets });
+        self.again = self.listing.as_ref().is_some_and(|l| l.path == path);
         // Shown as it was, until the answer is here.
         if let Some(listing) = self.cache.take(&path) {
             let from = self.listing.as_ref().map(|l| l.path.clone());
             self.back = self.back.take().or(from);
             self.show(listing);
+            self.again = true;
         }
         cx.notify();
+    }
+
+    /// Scrolls the path to its right end. Going too far is corrected when it is drawn.
+    fn show_end(&self) {
+        self.steps.set_offset(point(px(-1_000_000.), px(0.)));
     }
 
     fn show(&mut self, mut listing: Listing) {
         sort(&mut listing.entries, self.order.0, self.order.1);
         if self.listing.as_ref().is_none_or(|l| l.path != listing.path) {
             self.scroll = UniformListScrollHandle::new();
-            self.steps.scroll_to_item(steps(&listing.path).len() - 1);
+            self.show_end();
             (self.pressed, self.band, self.anchor) = (None, None, None);
             if let Some(old) = self.listing.take() {
                 self.cache.put(old);
@@ -764,6 +797,22 @@ impl FilesView {
         self.listing.as_ref().and_then(|l| String::from_utf8(l.path.as_bytes().to_vec()).ok())
     }
 
+    /// For the status line: whether a folder is being read, and what there is to say.
+    pub fn progress(&self) -> Option<(bool, String)> {
+        let old = self.listing.as_ref().map(|l| l.read.elapsed());
+        let cached = |least| old.filter(|old| *old >= least).map(|old| format!("Cached {}", age(old)));
+        match &self.waiting {
+            Some(_) if self.again => {
+                let cached = cached(Duration::from_secs(1)).map(|cached| format!("{cached}, refreshing..."));
+                Some((true, cached.unwrap_or_else(|| "Refreshing...".into())))
+            }
+            Some((_, path)) if path.is_empty() => Some((true, "Opening...".into())),
+            Some((_, path)) => Some((true, format!("Opening {}...", sftp::shown(path.as_bytes())))),
+            // What was just read is not worth a word.
+            None => cached(OLD).map(|cached| (false, cached)),
+        }
+    }
+
     pub fn ready(&self) -> bool {
         self.asks.is_some() && self.listing.is_some()
     }
@@ -817,6 +866,17 @@ impl FilesView {
                 });
             }))
         })
+    }
+
+    /// To make something in the folder that is open.
+    fn new_menu(this: &Entity<Self>, menu: PopupMenu) -> PopupMenu {
+        let (folder, file) = (this.clone(), this.clone());
+        menu.item(PopupMenuItem::new("New folder...").on_click(move |_, window, cx| {
+            folder.update(cx, |this, cx| this.ask_name(("New folder", "Create"), "", window, cx, Ask::MakeFolder));
+        }))
+        .item(PopupMenuItem::new("New file...").on_click(move |_, window, cx| {
+            file.update(cx, |this, cx| this.ask_name(("New file", "Create"), "", window, cx, Ask::MakeFile));
+        }))
     }
 
     fn render_heading(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -885,6 +945,7 @@ impl FilesView {
 
     fn edit_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.typing = !self.typing;
+        self.show_end();
         if let Some(listing) = self.listing.as_ref().filter(|_| self.typing) {
             let shown = sftp::shown(listing.path.as_bytes());
             self.path.update(cx, |path, cx| path.set_value(shown, window, cx));
@@ -900,7 +961,8 @@ impl FilesView {
         let ready = self.ready();
         let edit = Button::new("edit-path").small().ghost().icon(Lucide::Pencil).tooltip("Edit path").disabled(!ready);
         let edit = edit.selected(self.typing).on_click(cx.listener(|this, _, window, cx| this.edit_path(window, cx)));
-        let bar = line().flex_1().min_w(px(240.)).gap_1();
+        // As wide as the path is, so that the buttons go below before they would cover it.
+        let bar = line().flex_auto().max_w_full().min_w(px(if self.typing { 400. } else { 240. })).gap_1();
         if self.typing {
             let field = div().flex_1().min_w_0().child(Input::new(&self.path).small().disabled(!ready)).on_key_down(
                 cx.listener(|this, e: &KeyDownEvent, window, cx| {
@@ -929,20 +991,13 @@ impl FilesView {
         let ready = self.ready();
         let chosen: Vec<_> = self.selected.iter().cloned().collect();
         let count = |label: &str| if chosen.is_empty() { label.to_owned() } else { format!("{label} ({})", chosen.len()) };
-        let (from, gone, this) = (chosen.clone(), chosen.clone(), cx.entity());
-        let list = cx.entity();
+        let (from, this) = (chosen.clone(), cx.entity());
         let buttons = line()
             .flex_none()
-            .child(self.render_bookmarks(cx))
             .child(Button::new("reload").small().ghost().icon(Lucide::RefreshCw).tooltip("Refresh").disabled(!ready).on_click(
                 cx.listener(|this, _, _, cx| this.reload(cx)),
             ))
-            .child(Button::new("columns").small().ghost().icon(Lucide::Columns3).tooltip("Order and columns").dropdown_menu(
-                move |menu, _, cx| Self::list_menu(&list, menu, cx),
-            ))
-            .child(Button::new("folder").small().outline().icon(Lucide::FolderPlus).label("New folder").disabled(!ready).on_click(
-                cx.listener(|this, _, window, cx| this.ask_name(("New folder", "Create"), "", window, cx, Ask::MakeFolder)),
-            ))
+            .child(self.render_bookmarks(cx))
             .child(
                 Button::new("upload").small().outline().icon(Lucide::Upload).label("Upload").disabled(!ready).dropdown_caret(true).dropdown_menu(
                     move |menu, _, _| {
@@ -958,13 +1013,9 @@ impl FilesView {
             .child(
                 Button::new("download").min_w(px(134.)).small().outline().icon(Lucide::Download).label(count("Download")).disabled(!ready || chosen.is_empty())
                     .on_click(cx.listener(move |this, _, window, cx| this.download(from.clone(), window, cx))),
-            )
-            .child(
-                Button::new("delete").min_w(px(92.)).small().danger().label(count("Delete")).disabled(!ready || chosen.is_empty())
-                    .on_click(cx.listener(move |this, _, window, cx| this.delete(gone.clone(), window, cx))),
             );
-        // The buttons have room for a number, or choosing files could move the list. In a narrow
-        // window they are below the path.
+        // "Download" has room for a number, or choosing files could move the list. In a narrow
+        // window the buttons are below the path.
         line().flex_wrap().child(self.render_path(cx)).child(buttons)
     }
 
@@ -1024,6 +1075,7 @@ impl FilesView {
                 false => vec![target.path.clone()],
             };
             let (open, download, rename, delete, edit) = (menu.clone(), menu.clone(), menu.clone(), menu.clone(), menu.clone());
+            let new = menu.clone();
             let file = target.path.clone();
             let (folder, from, entry) = (target.path.clone(), paths.clone(), target.clone());
             popup
@@ -1046,6 +1098,8 @@ impl FilesView {
                         this.ask_name(("Rename", "Rename"), &entry.name, window, cx, move |to| Ask::Rename { from: from.clone(), to });
                     });
                 }))
+                .separator()
+                .map(|popup| Self::new_menu(&new, popup))
                 .separator()
                 .item(PopupMenuItem::new("Delete...").danger().on_click(move |_, window, cx| {
                     delete.update(cx, |this, cx| this.delete(paths.clone(), window, cx));
@@ -1222,8 +1276,12 @@ impl Render for FilesView {
         if let Some(r) = &self.resizing {
             wanted.widths.insert(r.column, r.now);
         }
+        let width = window.viewport_size().width;
+        if std::mem::replace(&mut self.width, width) != width {
+            self.show_end();
+        }
         // Without the space at the sides.
-        self.columns = fit(&wanted, f32::from(window.viewport_size().width) - 32.);
+        self.columns = fit(&wanted, f32::from(width) - 32.);
         if self.order != (wanted.sort, wanted.descending) {
             self.order = (wanted.sort, wanted.descending);
             if let Some(listing) = &mut self.listing {
@@ -1232,8 +1290,15 @@ impl Render for FilesView {
         }
         let page = column().id("files").relative().track_focus(&self.focus).size_full().p_2().gap_2();
         let page = page.on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-            if e.keystroke.key == "a" && e.keystroke.modifiers.control && this.focus.is_focused(window) {
-                this.select_all(cx);
+            if !this.focus.is_focused(window) {
+                return;
+            }
+            match e.keystroke.key.as_str() {
+                "a" if e.keystroke.modifiers.control => this.select_all(cx),
+                "delete" if this.ready() && !e.keystroke.modifiers.modified() && !this.selected.is_empty() => {
+                    this.delete(this.selected.iter().cloned().collect(), window, cx);
+                }
+                _ => {}
             }
         }));
         let page = page.child(self.render_top(cx));
@@ -1293,6 +1358,9 @@ impl Render for FilesView {
             area.drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(color.opacity(0.15)))
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| this.upload(paths.paths().to_vec(), None)))
         });
+        // Beside the files, which have menus of their own.
+        let (this, ready) = (cx.entity(), self.ready());
+        let area = area.context_menu(move |menu, _, _| if ready { Self::new_menu(&this, menu) } else { menu });
         page.child(area).children(self.render_jobs(cx))
     }
 }

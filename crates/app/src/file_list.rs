@@ -1,6 +1,10 @@
 //! The order and the columns of a list of files, and the folders that were open before.
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    time::Duration,
+};
 
 use sshtabs_core::{
     ssh::sftp::{self, Entry, Kind, Listing, RemotePath},
@@ -100,6 +104,17 @@ pub fn steps(path: &RemotePath) -> Vec<(String, RemotePath)> {
     steps
 }
 
+/// Such as "2h".
+pub fn age(age: Duration) -> String {
+    let seconds = age.as_secs();
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86400 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86400),
+    }
+}
+
 /// Folders that were open before, to show at once while they are read again.
 #[derive(Default)]
 pub struct Cache {
@@ -152,6 +167,8 @@ impl Cache {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     fn entry(name: &str, kind: Kind, size: u64) -> Entry {
@@ -190,6 +207,13 @@ mod tests {
     }
 
     #[test]
+    fn ages_are_short() {
+        let age = |seconds| age(Duration::from_secs(seconds));
+        assert_eq!([age(0), age(59), age(60), age(3599)], ["0s", "59s", "1m", "59m"]);
+        assert_eq!([age(3600), age(2 * 3600 + 1800), age(86400), age(100 * 86400)], ["1h", "2h", "1d", "100d"]);
+    }
+
+    #[test]
     fn a_path_has_steps() {
         let steps = |path: &str| steps(&path.into()).into_iter().map(|(n, p)| format!("{n}={}", sftp::shown(p.as_bytes()))).collect::<Vec<_>>();
         assert_eq!(steps("/a/b b/c"), ["/=/", "a=/a", "b b=/a/b b", "c=/a/b b/c"]);
@@ -209,7 +233,11 @@ mod tests {
 
     #[test]
     fn the_cache_forgets_the_oldest() {
-        let folder = |path: &str, files| Listing { path: path.into(), entries: vec![entry("x", Kind::File, 0); files] };
+        let folder = |path: &str, files| Listing {
+            path: path.into(),
+            entries: vec![entry("x", Kind::File, 0); files],
+            read: Instant::now(),
+        };
         let mut cache = Cache::default();
         cache.put(folder("/a", MOST / 2));
         cache.put(folder("/b", MOST / 3));

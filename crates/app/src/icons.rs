@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use gpui_kit::{AssetSource, Result, SharedString, assets::Assets};
 
 gpui_kit::assets::icon_assets!(Extra, [
-    Bookmark, Cable, Check, Columns3, Download, FingerprintPattern, FolderPlus, GripVertical, KeyRound, Link, Lock, Pencil, Server, ShieldCheck, Trash, Unlink,
+    Bookmark, Cable, Check, Download, FingerprintPattern, GripVertical, KeyRound, Link, Lock, Pencil, Server, ShieldCheck, Trash, Unlink,
     Upload, Zap,
 ]);
 

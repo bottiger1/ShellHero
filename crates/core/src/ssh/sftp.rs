@@ -13,7 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use russh::{
@@ -40,6 +40,8 @@ pub enum Ask {
     /// Shows a folder. An empty path is the user's own. The number comes back with the answer.
     List { path: RemotePath, ticket: u64 },
     MakeFolder(RemotePath),
+    /// An empty one. Does nothing when the name is taken.
+    MakeFile(RemotePath),
     /// Does nothing when the new name is taken.
     Rename { from: RemotePath, to: RemotePath },
     /// Folders with everything in them.
@@ -91,6 +93,8 @@ pub enum Saved {
 pub struct Listing {
     pub path: RemotePath,
     pub entries: Vec<Entry>,
+    /// When it was read.
+    pub read: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -714,6 +718,15 @@ async fn answer(sftp: &Arc<Server>, ask: Ask) -> Told {
             let name = name_of(&path);
             changed(sftp.create_dir(path).await, name)
         }
+        Ask::MakeFile(path) => {
+            let name = name_of(&path);
+            // Not every server says why it refuses to make it.
+            if sftp.symlink_metadata(path.clone()).await.is_ok() {
+                return Told::Changed(Err(format!("{name} exists already.")));
+            }
+            let new = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+            changed(sftp.open_with_flags(path, new).await.map(drop), name)
+        }
         Ask::Rename { from, to } => {
             // Some servers would replace it.
             if sftp.symlink_metadata(to.clone()).await.is_ok() {
@@ -862,7 +875,7 @@ async fn list(sftp: &Arc<Server>, path: RemotePath) -> Result<Listing, Error> {
             _ => {}
         }
     }
-    Ok(Listing { path, entries })
+    Ok(Listing { path, entries, read: Instant::now() })
 }
 
 /// Deletes a file, a link, or a folder with everything in it. Never what a link leads to.

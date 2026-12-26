@@ -951,11 +951,15 @@ impl Workspace {
             )
     }
 
-    /// What was copied or pasted at the left, tunnels and encryption at the right.
+    /// What was copied or pasted and the folder being read at the left, tunnels and encryption at the right.
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = self.active().map(|view| view.read(cx));
         let theme = cx.theme();
+        let folder = view.and_then(|v| v.files.as_ref()).and_then(|files| files.read(cx).progress());
         let left = match (&self.notice, view.map(|v| &v.status)) {
+            (_, Some(Status::Connected { .. })) if folder.as_ref().is_some_and(|(busy, _)| *busy) => {
+                line().children(folder.map(|(_, text)| text))
+            }
             (Some((text, _)), _) => line()
                 .gap_1()
                 .text_color(theme.foreground)
@@ -963,7 +967,7 @@ impl Workspace {
                 .child(text.clone()),
             (None, Some(Status::Connecting)) => line().child("Connecting..."),
             (None, Some(Status::Closed(_))) => line().child("Not connected"),
-            _ => line(),
+            (None, _) => line().children(folder.map(|(_, text)| text)),
         };
         let tunnels = view.filter(|v| v.files.is_none()).map(|v| tunnels::summary(&v.tunnels).unwrap_or_else(|| "Tunnels".into()));
         let place = view.map(|v| {

@@ -164,6 +164,11 @@ async fn folders_are_listed_and_changed() {
     w.changed(Ask::Rename { from: path("/file.txt"), to: path("/new/moved.txt") }).await.unwrap();
     let taken = w.changed(Ask::Rename { from: path("/new/moved.txt"), to: path("/dir") }).await;
     assert_eq!(taken.unwrap_err(), "dir exists already.");
+    w.changed(Ask::MakeFile(path("/new/empty.txt"))).await.unwrap();
+    assert_eq!(fs::read(w.there.path().join("new/empty.txt")).unwrap(), b"");
+    let taken = w.changed(Ask::MakeFile(path("/dir/inner.txt"))).await;
+    assert_eq!(taken.unwrap_err(), "inner.txt exists already.");
+    assert_eq!(fs::read(w.there.path().join("dir/inner.txt")).unwrap().len(), 5);
     // Deleting a link leaves what it leads to.
     w.changed(Ask::Delete(vec![path("/to-dir"), path("/new")])).await.unwrap();
     assert_eq!(all(&w.there), ["dir", "dir/inner.txt"]);
