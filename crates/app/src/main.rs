@@ -6,7 +6,7 @@ use std::{
 };
 
 use gpui_kit::{App, Bounds};
-use sshtabs::{dialogs, errors, platform::{ask, tell}, shared::Shared, workspace};
+use sshtabs::{dialogs, errors, hotkeys, platform::{ask, tell}, shared::Shared, workspace};
 use sshtabs_core::{
     APP_NAME,
     ssh::known_hosts::OpenSshFile,
@@ -85,8 +85,8 @@ fn main() {
     let handle = runtime.handle().clone();
     gpui_kit::application().with_assets(sshtabs::icons::Icons).run(move |cx: &mut App| {
         gpui_kit::init(cx);
-        workspace::init(cx);
         cx.set_global(Shared { store, runtime: handle, zoom: 0. });
+        hotkeys::init(cx);
         let limit = |cx: &mut App| sshtabs_core::ssh::sftp::limit_all(u64::from(Shared::settings(cx).speed_limit) << 10);
         limit(cx);
         cx.observe_global::<Shared>(limit).detach();

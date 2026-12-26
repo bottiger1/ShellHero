@@ -7,6 +7,7 @@ pub mod import;
 pub mod keys;
 pub mod master;
 pub mod methods;
+pub mod properties;
 pub mod server;
 pub mod settings;
 pub mod themes;

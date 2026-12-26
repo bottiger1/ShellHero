@@ -5,6 +5,7 @@ use std::{
     fs,
     io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::PathBuf,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -32,6 +33,10 @@ pub struct Setup {
     #[allow(dead_code, reason = "the demo always has one")]
     pub no_shell: bool,
     pub posix_rename: bool,
+    /// Permissions that were set, by path. This PC has no such thing.
+    pub modes: Arc<Mutex<HashMap<String, u32>>>,
+    /// The permissions of this one cannot be changed.
+    pub not_mine: &'static str,
 }
 
 enum Open {
@@ -133,7 +138,11 @@ impl FileServer {
             if path == "/odd" { attrs.set_dir(true) } else { attrs.set_regular(true) }
             return Ok(attrs);
         }
-        Ok(FileAttributes::from(&fs::symlink_metadata(self.local(path)).map_err(failed)?))
+        let mut attrs = FileAttributes::from(&fs::symlink_metadata(self.local(path)).map_err(failed)?);
+        if let Some(mode) = self.setup.modes.lock().unwrap().get(path) {
+            attrs.permissions = Some(attrs.permissions.unwrap_or(0) & 0o170000 | mode);
+        }
+        Ok(attrs)
     }
 
     fn keep(&mut self, id: u32, open: Open) -> Handle {
@@ -143,6 +152,12 @@ impl FileServer {
     }
 
     fn set(&self, path: &str, attrs: &FileAttributes) -> Reply<()> {
+        if let Some(mode) = attrs.permissions {
+            if path == self.setup.not_mine {
+                return Err(StatusCode::PermissionDenied.into());
+            }
+            self.setup.modes.lock().unwrap().insert(path.into(), mode & 0o7777);
+        }
         if let Some(time) = attrs.mtime {
             let file = fs::OpenOptions::new().write(true).open(self.local(path)).map_err(failed)?;
             file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(time.into())).map_err(failed)?;
@@ -238,6 +253,9 @@ impl Handler for FileServer {
             let open = if self.setup.endless { Open::Endless(names) } else { Open::Folder(Some(names)) };
             return Ok(self.keep(id, open));
         }
+        if self.setup.modes.lock().unwrap().get(&path).is_some_and(|mode| mode & 0o500 != 0o500) {
+            return Err(StatusCode::PermissionDenied.into());
+        }
         let mut names = Vec::new();
         for entry in fs::read_dir(self.local(&path)).map_err(failed)? {
             let name = entry.map_err(failed)?.file_name().to_string_lossy().into_owned();
@@ -283,6 +301,12 @@ impl Handler for FileServer {
     async fn rmdir(&mut self, id: u32, path: SftpString) -> Reply<Status> {
         fs::remove_dir(self.local(&self.real(&path, false))).map_err(failed)?;
         Ok(ok(id))
+    }
+
+    async fn readlink(&mut self, id: u32, path: SftpString) -> Reply<Name> {
+        let path = self.real(&path, false);
+        let link = self.setup.links.iter().find(|l| l.0 == path).ok_or(StatusCode::Failure)?;
+        Ok(Name { id, files: vec![File::dummy(link.1)] })
     }
 
     async fn realpath(&mut self, id: u32, path: SftpString) -> Reply<Name> {

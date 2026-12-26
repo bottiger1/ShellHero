@@ -51,6 +51,11 @@ pub enum Ask {
     Rename { from: RemotePath, to: RemotePath },
     /// Folders with everything in them.
     Delete(Vec<RemotePath>),
+    /// Never of links, or of what they lead to.
+    Permissions { paths: Vec<RemotePath>, change: Change },
+    /// Looks at one file, folder or link, and counts what is in folders. Goes on until nobody
+    /// listens any more.
+    Properties { path: Option<RemotePath>, folders: Vec<RemotePath>, tell: mpsc::UnboundedSender<Fact> },
     /// Copies files and folders into a folder on the server.
     Upload { from: Vec<PathBuf>, to: RemotePath },
     /// Copies files and folders into a folder on this PC.
@@ -86,6 +91,76 @@ pub enum Told {
     Ready(Source),
     /// The server has no file access. Nothing comes after this.
     Refused(String),
+}
+
+/// Which files and folders a [`Change`] is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Nothing inside folders.
+    Chosen,
+    All,
+    Files,
+    Folders,
+}
+
+/// New permissions for some files and folders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    /// Which bits to change, and what they become.
+    pub mask: u32,
+    pub bits: u32,
+    pub scope: Scope,
+    /// With [`Scope::All`], also changes who may run the files inside.
+    pub run_files: bool,
+}
+
+impl Change {
+    fn mode(&self, old: u32, folder: bool, inside: bool) -> u32 {
+        let wanted = match self.scope {
+            Scope::Chosen => !inside,
+            Scope::All => true,
+            Scope::Files => !folder,
+            Scope::Folders => folder,
+        };
+        let mut mask = if wanted { self.mask & 0o7777 } else { 0 };
+        if inside {
+            // Setuid and the like are only for what was chosen itself.
+            mask &= 0o777;
+            if !folder && self.scope == Scope::All && !self.run_files {
+                mask &= !0o111;
+            }
+        }
+        old & 0o7777 & !mask | self.bits & mask
+    }
+}
+
+/// An answer to [`Ask::Properties`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fact {
+    About(About),
+    Inside(Inside),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct About {
+    pub mode: Option<u32>,
+    pub size: u64,
+    pub modified: Option<u32>,
+    pub accessed: Option<u32>,
+    /// Where a link leads.
+    pub target: Option<RemotePath>,
+}
+
+/// What folders hold, as far as it is counted. A link counts as a file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Inside {
+    pub files: u64,
+    pub folders: u64,
+    pub bytes: u64,
+    /// Folders that this user cannot look into.
+    pub unread: u64,
+    pub done: bool,
 }
 
 /// Tells one version of a file on the server from another.
@@ -164,6 +239,7 @@ pub struct Entry {
     pub modified: Option<u32>,
     /// Comes later than the rest, with [`Told::Created`].
     pub created: Option<u32>,
+    pub mode: Option<u32>,
     /// Such as "drwxr-xr-x". Empty when the server does not say, like the owner.
     pub permissions: String,
     /// Such as "root:root", or numbers.
@@ -223,15 +299,22 @@ pub enum Task {
     Upload,
     Download,
     Delete,
+    Permissions,
 }
 
-/// One file or folder being copied, or some being deleted.
+impl Task {
+    pub fn copies(self) -> bool {
+        matches!(self, Task::Upload | Task::Download)
+    }
+}
+
+/// One file or folder being copied, or some being deleted or changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub id: u64,
     pub name: String,
     pub task: Task,
-    /// Bytes, or files and folders to delete. The total is only known once it runs.
+    /// Bytes, or files and folders to delete or change. The total is only known once it runs.
     pub done: u64,
     pub total: u64,
     pub pace: Pace,
@@ -679,6 +762,7 @@ enum What {
     Upload { from: PathBuf, to: RemotePath },
     Download { from: RemotePath, to: PathBuf },
     Delete(Vec<RemotePath>),
+    Permissions(Vec<RemotePath>, Change),
 }
 
 /// Files by their whole path, here or on the server.
@@ -785,7 +869,7 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
     let _ = desk.told.send(Told::Ready(source));
     let mut work: Vec<Work> = Vec::new();
     let mut next_id = 0;
-    // One that copies and one that deletes, and those that are paused.
+    // One that copies and one that deletes or changes, and those that are paused.
     let mut running: Vec<Running> = Vec::new();
     // All of them end with this function.
     let mut jobs = JoinSet::new();
@@ -826,14 +910,24 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
                         let to = to.join(local_name_of(&from));
                         work.push(Work::new(next_id, name_of(&from), What::Download { from, to }));
                     },
-                    Ask::Delete(paths) => if let Some(first) = paths.first() {
+                    Ask::Delete(paths) => if !paths.is_empty() {
                         next_id += 1;
-                        let name = match paths.len() {
-                            1 => name_of(first),
-                            n => format!("{n} items"),
-                        };
-                        work.push(Work::new(next_id, name, What::Delete(paths)));
+                        work.push(Work::new(next_id, name_all(&paths), What::Delete(paths)));
                     },
+                    Ask::Permissions { paths, change } => if !paths.is_empty() {
+                        next_id += 1;
+                        work.push(Work::new(next_id, name_all(&paths), What::Permissions(paths, change)));
+                    },
+                    Ask::Properties { path, folders, tell } => {
+                        news = false;
+                        let sftp = sftp.clone();
+                        small.spawn(async move {
+                            tokio::select! {
+                                () = tell.closed() => {}
+                                () = properties(&sftp, path, folders, &tell) => {}
+                            }
+                        });
+                    }
                     Ask::Pause { id, pause } => for w in work.iter_mut().filter(|w| w.job.id == id) {
                         w.job.paused = pause;
                         w.pause.send_replace(pause);
@@ -937,7 +1031,7 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
                     }
                 }
                 // There is nothing left to say about it.
-                work.retain(|w| w.job.id != r.id || w.job.task != Task::Delete || !matches!(w.job.state, State::Done { .. }));
+                work.retain(|w| w.job.id != r.id || w.job.task.copies() || !matches!(w.job.state, State::Done { .. }));
             }
             Some(ended) = edits.join_next_with_id(), if !edits.is_empty() => {
                 news = false;
@@ -965,9 +1059,9 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
                 }
             }
         }
-        // Deleting does not wait for what is copied, and nothing waits for what is paused.
-        for deletes in [false, true] {
-            let kind = |w: &Work| (w.job.task == Task::Delete) == deletes && !w.job.paused;
+        // Deleting and changing do not wait for what is copied, and nothing waits for what is paused.
+        for copies in [true, false] {
+            let kind = |w: &Work| w.job.task.copies() == copies && !w.job.paused;
             if work.iter().any(|w| kind(w) && w.job.state == State::Running) {
                 continue;
             }
@@ -992,6 +1086,7 @@ impl Work {
             What::Upload { .. } => Task::Upload,
             What::Download { .. } => Task::Download,
             What::Delete(_) => Task::Delete,
+            What::Permissions(..) => Task::Permissions,
         };
         Self {
             job: Job { id, name, task, done: 0, total: 0, pace: Pace::default(), paused: false, limit: 0, state: State::Waiting },
@@ -1002,7 +1097,7 @@ impl Work {
             speed: Arc::default(),
             since: Instant::now(),
             meter: Meter::default(),
-            shown: task != Task::Delete,
+            shown: task.copies(),
         }
     }
 
@@ -1017,6 +1112,73 @@ impl Work {
         self.job.pace = self.meter.pace(Instant::now(), self.job.done, self.job.total);
         old != (self.job.done, self.job.total, self.job.pace)
     }
+}
+
+fn name_all(paths: &[RemotePath]) -> String {
+    match paths {
+        [one] => name_of(one),
+        _ => format!("{} items", paths.len()),
+    }
+}
+
+async fn properties(sftp: &Arc<Server>, path: Option<RemotePath>, folders: Vec<RemotePath>, tell: &mpsc::UnboundedSender<Fact>) {
+    if let Some(path) = path {
+        let _ = tell.send(match sftp.symlink_metadata(path.clone()).await {
+            Ok(m) => Fact::About(About {
+                mode: m.permissions,
+                size: m.len(),
+                modified: m.mtime,
+                accessed: m.atime,
+                target: if m.is_symlink() { sftp.read_link(path).await.ok() } else { None },
+            }),
+            Err(e) => Fact::Failed(say(&e)),
+        });
+    }
+    if folders.is_empty() {
+        return;
+    }
+    let (mut inside, mut told) = (Inside::default(), Instant::now());
+    let mut waiting = folders;
+    // One after the other would take long when the server is far away.
+    let mut reading = JoinSet::new();
+    loop {
+        while reading.len() < 8
+            && let Some(folder) = waiting.pop()
+        {
+            let sftp = sftp.clone();
+            reading.spawn(async move { read(&sftp, &folder, &mut Room::new()).await });
+        }
+        let Some(result) = reading.join_next().await else { break };
+        match result {
+            Ok(Ok(found)) => {
+                for (path, m) in found {
+                    if m.is_dir() {
+                        inside.folders += 1;
+                        waiting.push(path);
+                    } else {
+                        inside.files += 1;
+                        inside.bytes = inside.bytes.saturating_add(m.len());
+                    }
+                }
+            }
+            Ok(Err(Error::Status(_))) => inside.unread += 1,
+            Ok(Err(e)) => {
+                let _ = tell.send(Fact::Failed(say(&e)));
+                return;
+            }
+            Err(_) => return,
+        }
+        if inside.files + inside.folders > MOST_STEPS as u64 {
+            let _ = tell.send(Fact::Inside(inside));
+            let _ = tell.send(Fact::Failed(TOO_MANY.into()));
+            return;
+        }
+        if told.elapsed() > Duration::from_millis(200) {
+            told = Instant::now();
+            let _ = tell.send(Fact::Inside(inside));
+        }
+    }
+    let _ = tell.send(Fact::Inside(Inside { done: true, ..inside }));
 }
 
 async fn answer(sftp: &Arc<Server>, ask: Ask) -> Told {
@@ -1157,6 +1319,7 @@ async fn list(sftp: &Arc<Server>, path: RemotePath, stop: Arc<AtomicBool>) -> Re
             size: m.len(),
             modified: m.mtime,
             created: None,
+            mode: m.permissions,
             permissions: permission_text(&m),
             owner: owner_text(&m),
         });
@@ -1298,6 +1461,7 @@ impl Copy {
             What::Upload { from, to } => self.upload(from, to).await,
             What::Download { from, to } => self.download(from, to).await,
             What::Delete(paths) => self.delete(paths).await.map(|()| 0),
+            What::Permissions(paths, change) => self.permissions(paths, change).await.map(|()| 0),
         }
     }
 
@@ -1370,6 +1534,111 @@ impl Copy {
             self.progress.add(1);
         }
         Ok(())
+    }
+
+    // --- Permissions
+
+    /// Goes on after what the server refuses, and tells about it at the end. Links are left alone.
+    async fn permissions(&self, paths: Vec<RemotePath>, change: Change) -> Result<(), Halt> {
+        let set = |path: RemotePath, mode: u32| {
+            let sftp = self.sftp.clone();
+            async move {
+                let mode = FileAttributes { permissions: Some(mode), ..FileAttributes::empty() };
+                (name_of(&path), sftp.set_metadata(path, mode).await)
+            }
+        };
+        let mut refused = (0, String::new());
+        // Without a connection there is no point in going on.
+        let mut check = |(name, result): (String, Result<(), Error>)| match result {
+            Err(e @ Error::Status(_)) => {
+                refused.0 += 1;
+                if refused.1.is_empty() {
+                    refused.1 = format!("{name}: {}", say(&e));
+                }
+                Ok(())
+            }
+            result => about(name, result.map_err(Halt::from)),
+        };
+        let count = |n: u64| self.progress.total.fetch_add(n, Ordering::Relaxed);
+        // What can be changed in any order, and folders that can only be changed after what is in
+        // them, because this user has no way in afterwards.
+        let (mut todo, mut last) = (VecDeque::new(), Vec::new());
+        let (mut folders, mut room) = (VecDeque::new(), Room::new());
+        let mut asked = JoinSet::new();
+        let look = async {
+            let mut found = Vec::new();
+            for path in paths {
+                match self.sftp.symlink_metadata(path.clone()).await {
+                    Ok(m) => found.push((path, m)),
+                    Err(e) => check((name_of(&path), Err(e)))?,
+                }
+            }
+            let mut inside = false;
+            loop {
+                for (path, m) in found {
+                    if m.is_symlink() {
+                        continue;
+                    }
+                    let (old, folder) = (m.permissions.map(|p| p & 0o7777), m.is_dir());
+                    let new = change.mode(old.unwrap_or(0), folder, inside);
+                    // Not every server tells what they are.
+                    let changes = old != Some(new) && (old.is_some() || new != 0);
+                    if changes {
+                        count(1);
+                    }
+                    if !folder || change.scope == Scope::Chosen {
+                        if changes {
+                            todo.push_back((path, new));
+                        }
+                        continue;
+                    }
+                    let old = old.unwrap_or(0o700);
+                    // Lets this user in first, where that is what is asked for.
+                    if changes && new & 0o700 & !old != 0 {
+                        // When it is refused, so is the change itself, which tells about it.
+                        let _ = set(path.clone(), old | new & 0o700).await;
+                    }
+                    if changes {
+                        if new & 0o500 == 0o500 { todo.push_back((path.clone(), new)) } else { last.push((path.clone(), new)) }
+                    }
+                    folders.push_back(path);
+                }
+                inside = true;
+                let Some(folder) = folders.pop_front() else { break Ok(()) };
+                found = match read(&self.sftp, &folder, &mut room).await {
+                    Ok(found) => found,
+                    Err(e) => {
+                        check((name_of(&folder), Err(e)))?;
+                        Vec::new()
+                    }
+                };
+            }
+        };
+        self.progress.or_stop(look).await?;
+        let work = async {
+            loop {
+                while asked.len() < 16
+                    && let Some((path, mode)) = todo.pop_front()
+                {
+                    asked.spawn(set(path, mode));
+                }
+                let Some(answer) = asked.join_next().await else { break };
+                check(answer.map_err(io::Error::from)?)?;
+                self.progress.add(1);
+            }
+            // The innermost ones were found last.
+            for (path, mode) in last.into_iter().rev() {
+                check(set(path, mode).await)?;
+                self.progress.add(1);
+            }
+            Ok(())
+        };
+        self.progress.or_stop(work).await?;
+        match refused {
+            (0, _) => Ok(()),
+            (1, why) => Err(Halt::Failed(why)),
+            (n, why) => Err(Halt::Failed(format!("{n} could not be changed. {why}"))),
+        }
     }
 
     // --- For an editor

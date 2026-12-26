@@ -154,6 +154,8 @@ pub enum EndKind {
     HostKeyChanged { host: String, port: u16, old: Vec<String>, new: String },
     /// Post-quantum is required and the server has none.
     NoPostQuantum,
+    /// The network or the server went away, or cannot be reached. It may work again later.
+    Lost,
     Error,
 }
 
@@ -170,6 +172,10 @@ impl End {
 
     fn error(message: impl Into<String>) -> Self {
         Self { kind: EndKind::Error, message: message.into() }
+    }
+
+    fn lost(message: impl Into<String>) -> Self {
+        Self { kind: EndKind::Lost, message: message.into() }
     }
 
     fn cancelled() -> Self {
@@ -190,7 +196,8 @@ fn what(kind: &AlgorithmKind) -> &'static str {
 impl From<russh::Error> for End {
     fn from(e: russh::Error) -> Self {
         use russh::Error as E;
-        End::error(match e {
+        let gone = matches!(e, E::KeepaliveTimeout | E::IO(_) | E::Disconnect | E::HUP | E::SendError | E::RecvError);
+        let message = match e {
             E::NoCommonAlgo { kind, theirs, .. } => {
                 format!(
                     "This app and the server have no {} method in common. The server offers: {}.",
@@ -203,7 +210,8 @@ impl From<russh::Error> for End {
             E::Version => "This does not look like an SSH server.".into(),
             E::Disconnect | E::HUP | E::SendError | E::RecvError => CLOSED.into(),
             e => format!("Connection failed: {e}."),
-        })
+        };
+        if gone { End::lost(message) } else { End::error(message) }
     }
 }
 
@@ -450,7 +458,7 @@ impl client::Handler for Client {
         match reason {
             DisconnectReason::ReceivedDisconnect(info) => {
                 let text = clean(&info.message);
-                shared.end.get_or_insert(End::error(if text.is_empty() {
+                shared.end.get_or_insert(End::lost(if text.is_empty() {
                     CLOSED.into()
                 } else {
                     format!("The server closed the connection: {text}")
@@ -461,9 +469,9 @@ impl client::Handler for Client {
                 // Kept in one place because the original can only be used once.
                 if shared.end.is_none() && !matches!(e, russh::Error::UnknownKey | russh::Error::NoCommonAlgo { .. }) {
                     shared.end = Some(match &e {
-                        russh::Error::IO(io) => End::error(lost(io)),
-                        russh::Error::KeepaliveTimeout => End::error("The server stopped responding."),
-                        russh::Error::HUP | russh::Error::Disconnect => End::error(LOST),
+                        russh::Error::IO(io) => End::lost(lost(io)),
+                        russh::Error::KeepaliveTimeout => End::lost("The server stopped responding."),
+                        russh::Error::HUP | russh::Error::Disconnect => End::lost(LOST),
                         _ => return Err(e),
                     });
                 }
@@ -518,7 +526,11 @@ async fn run(options: Options, commands: mpsc::UnboundedReceiver<Command>, event
         Err(end) if [LOST, CLOSED].contains(&end.message.as_str()) => {
             // The handler learns the reason a moment after the channel closes.
             tokio::time::sleep(Duration::from_millis(50)).await;
-            lock(&shared).end.take().unwrap_or(end)
+            match lock(&shared).end.take() {
+                // Not during a login, see there.
+                Some(End { kind: EndKind::Lost, message }) => End { message, ..end },
+                better => better.unwrap_or(end),
+            }
         }
         Err(end) => end,
     }
@@ -528,30 +540,30 @@ async fn open_socket(options: &Options) -> Result<TcpStream, End> {
     let reach = |host: String, port: u16| async move {
         let connect = async {
             let mut last = None;
-            for addr in tokio::net::lookup_host((host.as_str(), port)).await.map_err(|_| End::error(format!("Cannot find a server called {host}.")))? {
+            for addr in tokio::net::lookup_host((host.as_str(), port)).await.map_err(|_| End::lost(format!("Cannot find a server called {host}.")))? {
                 match TcpStream::connect(addr).await {
                     Ok(socket) => return Ok(socket),
                     Err(e) => last = Some(e),
                 }
             }
-            Err(End::error(last.map_or_else(|| format!("Cannot find a server called {host}."), |e| lost(&e))))
+            Err(End::lost(last.map_or_else(|| format!("Cannot find a server called {host}."), |e| lost(&e))))
         };
         tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
-            .unwrap_or_else(|_| Err(End::error("The server did not answer.")))
+            .unwrap_or_else(|_| Err(End::lost("The server did not answer.")))
     };
     let host = options.host.trim_matches(['[', ']']).to_owned();
     let Some(proxy) = options.proxy.as_ref().filter(|p| !p.host.trim().is_empty()) else {
         return reach(host, options.port).await;
     };
-    let through = |e: End| End::error(format!("Proxy: {}", e.message));
+    let through = |e: End| End { message: format!("Proxy: {}", e.message), ..e };
     let mut socket = reach(proxy.host.trim().into(), proxy.port).await.map_err(through)?;
     let password = proxy.password.as_ref().map(Secret::reveal).transpose().map_err(|e| End::error(format!("Proxy: {e}.")))?;
     let login = (!proxy.username.is_empty())
         .then(|| (proxy.username.as_str(), password.as_ref().map_or("", |p| p.as_str())));
     tokio::time::timeout(CONNECT_TIMEOUT, socks::connect(&mut socket, &host, options.port, login))
         .await
-        .map_err(|_| End::error("The proxy did not answer."))?
+        .map_err(|_| End::lost("The proxy did not answer."))?
         .map_err(|e| End::error(format!("Proxy: {e}.")))?;
     Ok(socket)
 }
@@ -567,7 +579,7 @@ async fn while_alive<T>(alive: &watch::Receiver<()>, work: impl Future<Output = 
     // Let a login that failed at the same moment give its own, better reason.
     tokio::time::timeout(Duration::from_millis(300), work)
         .await
-        .unwrap_or_else(|_| Err(End::error(LOST)))
+        .unwrap_or_else(|_| Err(End::lost(LOST)))
 }
 
 /// Goes on until the window closes or the connection is lost.
@@ -581,7 +593,7 @@ async fn serve_files(
     events.serving.store(true, Ordering::Relaxed);
     loop {
         tokio::select! {
-            _ = alive.changed() => return Err(End::error(LOST)),
+            _ = alive.changed() => return Err(End::lost(LOST)),
             command = commands.recv() => match command {
                 Some(Command::Files(desk)) => {
                     desks.spawn(sftp::run(handle.clone(), alive.clone(), desk));
@@ -692,7 +704,7 @@ async fn session(
                 e => e.into(),
             }
         })?,
-        () = patience => return Err(End::error("The server accepted the connection but did not respond. It may not be an SSH server.")),
+        () = patience => return Err(End::lost("The server accepted the connection but did not respond. It may not be an SSH server.")),
     };
 
     let login = auth::Login {
@@ -701,7 +713,11 @@ async fn session(
         key: options.key.clone(),
         passphrase: options.passphrase.clone(),
     };
-    let typed = while_alive(&alive, auth::log_in(&mut handle, login, events)).await?;
+    let typed = while_alive(&alive, auth::log_in(&mut handle, login, events)).await.map_err(|end| match end.kind {
+        // Servers hang up after a wrong password too. Trying that again could lock the user out.
+        EndKind::Lost => End { kind: EndKind::Error, ..end },
+        _ => end,
+    })?;
 
     if options.files {
         let connected = Connected { security: lock(shared).security.clone(), typed_password: typed.password, user };
@@ -798,7 +814,7 @@ async fn session(
                         let _ = handle.disconnect(Disconnect::ByApplication, "", "").await;
                         return Ok(End::normal(status));
                     }
-                    return Err(End::error(LOST));
+                    return Err(End::lost(LOST));
                 }
                 Some(command) = commands.recv() => command,
                 Some((id, text)) = notes_in.recv() => {

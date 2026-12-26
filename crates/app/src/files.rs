@@ -49,7 +49,7 @@ const ROW: f32 = 28.;
 const OLD: Duration = Duration::from_secs(60);
 
 /// Such as "1.2 MB".
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut unit = 0;
     // Before it would be shown as 1024.0.
@@ -263,22 +263,20 @@ impl FilesView {
 
     /// What closing would end, if anything.
     pub fn warning(&self) -> Option<String> {
-        let deleting = self.asks.is_some() && self.jobs.iter().any(|j| !j.state.ended() && j.task == Work::Delete);
-        let copying = self.asks.is_some()
-            && (self.jobs.iter().any(|j| !j.state.ended() && j.task != Work::Delete)
-                || self.dragged.iter().any(|d| d.load(Ordering::Relaxed))
+        let does = |what: fn(Work) -> bool| self.asks.is_some() && self.jobs.iter().any(|j| !j.state.ended() && what(j.task));
+        let deleting = does(|task| task == Work::Delete);
+        let changing = does(|task| task == Work::Permissions);
+        let copying = does(Work::copies)
+            || self.asks.is_some() && (self.dragged.iter().any(|d| d.load(Ordering::Relaxed))
                 || self.edits.iter().any(|e| matches!(e.state, editing::State::Uploading(_))));
         let names = |unsent: bool| {
             let names: Vec<_> = self.edits.iter().filter(|e| e.is_unsent() == unsent).map(|e| e.name.as_str()).collect();
             names.first().map(|first| items(names.len(), first))
         };
-        if copying || deleting {
-            let what = match (copying, deleting) {
-                (true, true) => "copied and deleted",
-                (true, false) => "copied",
-                _ => "deleted",
-            };
-            Some(format!("Files are still being {what}. Closing stops that."))
+        if copying || deleting || changing {
+            let what = [(copying, "copied"), (deleting, "deleted"), (changing, "changed")];
+            let what: Vec<_> = what.into_iter().filter(|w| w.0).map(|w| w.1).collect();
+            Some(format!("Files are still being {}. Closing stops that.", what.join(" and ")))
         } else if let Some(names) = names(true) {
             Some(format!("Changes to {names} were not uploaded."))
         } else {
@@ -396,7 +394,7 @@ impl FilesView {
         cx.notify();
     }
 
-    fn ask(&self, ask: Ask) {
+    pub fn ask(&self, ask: Ask) {
         if let Some(asks) = &self.asks {
             let _ = asks.send(ask);
         }
@@ -1145,7 +1143,8 @@ impl FilesView {
                 false => vec![target.path.clone()],
             };
             let (open, download, rename, delete, edit) = (menu.clone(), menu.clone(), menu.clone(), menu.clone(), menu.clone());
-            let new = menu.clone();
+            let (new, about) = (menu.clone(), menu.clone());
+            let chosen: HashSet<_> = paths.iter().cloned().collect();
             let file = target.path.clone();
             let (folder, from, entry) = (target.path.clone(), paths.clone(), target.clone());
             popup
@@ -1174,6 +1173,14 @@ impl FilesView {
                 .item(PopupMenuItem::new("Delete...").danger().on_click(move |_, window, cx| {
                     delete.update(cx, |this, cx| this.delete(paths.clone(), window, cx));
                 }))
+                .separator()
+                .item(PopupMenuItem::new("Properties").on_click(move |_, window, cx| {
+                    let list = about.read(cx).listing.iter().flat_map(|l| &l.entries);
+                    let entries: Vec<_> = list.filter(|e| chosen.contains(&e.path)).cloned().collect();
+                    if !entries.is_empty() {
+                        dialogs::properties::open(about.clone(), entries, window, cx);
+                    }
+                }))
         })
         .into_any_element()
     }
@@ -1184,7 +1191,7 @@ impl FilesView {
         let button = |name: &'static str, label: &'static str| Button::new((name, id as usize)).xsmall().outline().label(label);
         let ask = |ask: fn(u64) -> Ask| cx.listener(move |this, _, _, _| this.ask(ask(id)));
         let stop = button("stop", "Stop").on_click(ask(Ask::Stop));
-        let copies = job.task != Work::Delete;
+        let copies = job.task.copies();
         let pause = job.paused;
         let hold = button("pause", if pause { "Resume" } else { "Pause" })
             .on_click(cx.listener(move |this, _, _, _| this.ask(Ask::Pause { id, pause: !pause })));
@@ -1212,7 +1219,7 @@ impl FilesView {
             }
             State::Done { left_out: 0 } => state.child(hint(format!("Done, {}", size(job.done)), cx)),
             State::Done { left_out } => state.child(hint(format!("Done, without {}", items(*left_out, "1 link or device")), cx)),
-            State::Stopped if !copies => state.child(hint(format!("Stopped, {} deleted", job.done), cx)),
+            State::Stopped if !copies => state.child(hint(format!("Stopped, {} {}", job.done, if job.task == Work::Delete { "deleted" } else { "changed" }), cx)),
             State::Stopped => state.child(hint("Stopped", cx)),
             State::Failed(why) => state.child(problem(why.clone(), cx).min_w_0()),
         };
@@ -1220,6 +1227,7 @@ impl FilesView {
             Work::Upload => Art::Upload,
             Work::Download => Art::Download,
             Work::Delete => Art::Delete,
+            Work::Permissions => Art::Lock,
         };
         line()
             .min_h(px(28.))

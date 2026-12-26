@@ -723,7 +723,7 @@ net_test!(losing_the_connection_in_a_shell_says_so, {
     tab.connected().await;
     server.cut();
     let end = tab.closed().await;
-    assert_eq!((end.kind, end.message.contains("lost")), (EndKind::Error, true), "{}", end.message);
+    assert_eq!((end.kind, end.message.contains("lost")), (EndKind::Lost, true), "{}", end.message);
 });
 
 net_test!(a_flood_does_not_block_closing, {
@@ -763,9 +763,9 @@ net_test!(unreachable_servers_give_clear_messages, {
     let server = TestServer::start(Setup::default()).await;
     let free = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
     let end = Tab::open(&server, |o| o.port = free).closed().await;
-    assert!(end.message.contains("Nothing is listening"), "{end:?}");
+    assert!(end.message.contains("Nothing is listening") && end.kind == EndKind::Lost, "{end:?}");
     let end = Tab::open(&server, |o| o.host = "no-such-host.invalid".into()).closed().await;
-    assert!(end.message.contains("Cannot find"), "{end:?}");
+    assert!(end.message.contains("Cannot find") && end.kind == EndKind::Lost, "{end:?}");
 });
 
 /// A SOCKS5 proxy built on the same code that serves SOCKS tunnels, plus an optional login.

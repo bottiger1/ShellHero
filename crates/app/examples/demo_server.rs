@@ -21,6 +21,9 @@ use tokio::net::{TcpListener, TcpStream};
 #[path = "../../core/src/ssh/file_server.rs"]
 mod file_server;
 
+/// Permissions that were set, for all connections.
+static MODES: std::sync::LazyLock<Arc<std::sync::Mutex<HashMap<String, u32>>>> = std::sync::LazyLock::new(Arc::default);
+
 struct Shell {
     input: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
@@ -64,6 +67,8 @@ impl server::Handler for Peer {
             slow: Duration::from_millis(15),
             slow_delete: Duration::from_millis(60),
             posix_rename: true,
+            modes: MODES.clone(),
+            not_mine: "/notes.txt",
             ..Default::default()
         };
         russh_sftp::server::run(channel.into_stream(), file_server::FileServer::new(setup)).await;

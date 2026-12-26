@@ -199,6 +199,7 @@ mod tests {
             size,
             modified: None,
             created: None,
+            mode: None,
             permissions: String::new(),
             owner: String::new(),
         }

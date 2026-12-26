@@ -1,9 +1,9 @@
 //! Settings for the whole app.
 
 use gpui_kit::{
-    App, Bounds, Context, Entity, Render, SharedString, Window, canvas,
+    App, Bounds, Context, Entity, Render, SharedString, Subscription, Window, canvas,
     component::{
-        ActiveTheme as _, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Selectable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
     },
@@ -20,6 +20,7 @@ use super::{
     server::{key_file, key_row, stored_row}, text, themes::ThemeEditor, value,
 };
 use crate::{
+    hotkeys::COMMANDS,
     shared::Shared,
     terminal_view::{Painter, hsla},
 };
@@ -31,13 +32,14 @@ const FONTS: [&str; 16] = [
     "Source Code Pro", "Ubuntu Mono",
 ];
 
-const PAGES: [&str; 6] = ["Login", "Servers", "Connection", "Appearance", "Drawing", "Files"];
+const PAGES: [&str; 7] = ["Login", "Servers", "Connection", "Appearance", "Drawing", "Files", "Hotkeys"];
 const LOGIN: usize = 0;
 const SERVERS: usize = 1;
 const CONNECTION: usize = 2;
 const APPEARANCE: usize = 3;
 const DRAWING: usize = 4;
 const FILES: usize = 5;
+const HOTKEYS: usize = 6;
 
 struct SettingsForm {
     page: usize,
@@ -58,6 +60,8 @@ struct SettingsForm {
     themes: Entity<ThemeEditor>,
     preview: Option<(Theme, Box<Frame>)>,
     painter: Option<(String, f32, Painter)>,
+    /// The hotkey that is being changed, by its place, while the next keys are caught.
+    catching: Option<(usize, Subscription)>,
     error: Option<String>,
 }
 
@@ -92,6 +96,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
         themes: cx.new(|cx| ThemeEditor::new(window, cx)),
         preview: None,
         painter: None,
+        catching: None,
         error: None,
     };
     let form = cx.new(|cx| {
@@ -177,6 +182,61 @@ impl SettingsForm {
             Err((page, e)) => (self.page, self.error) = (page, Some(e)),
         }
         cx.notify();
+    }
+
+    /// The next keys are for this command, whatever they do otherwise.
+    fn catch(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.error = None;
+        let this = cx.weak_entity();
+        let keys = cx.intercept_keystrokes(move |e, _, cx| {
+            cx.stop_propagation();
+            let _ = this.update(cx, |this, cx| {
+                this.error = match e.keystroke.key.as_str() {
+                    "escape" if !e.keystroke.modifiers.modified() => None,
+                    _ => COMMANDS[i].change(&e.keystroke, &mut this.settings.hotkeys).err(),
+                };
+                if this.error.is_none() {
+                    this.catching = None;
+                }
+                cx.notify();
+            });
+        });
+        self.catching = Some((i, keys));
+        cx.notify();
+    }
+
+    fn render_hotkeys(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let changed = &self.settings.hotkeys;
+        column().gap_2().children(COMMANDS.iter().enumerate().map(|(i, command)| {
+            let catching = self.catching.as_ref().is_some_and(|c| c.0 == i);
+            let shown = command.shown(changed);
+            let text = if catching { "Press the keys...".into() } else { shown.clone().unwrap_or_else(|| "None".into()) };
+            let button = |id, label: &'static str| Button::new((id, i)).small().ghost().label(label);
+            row(
+                command.label,
+                line()
+                    .child(Button::new(("hotkey", i)).small().outline().w(px(180.)).label(text).selected(catching).on_click(
+                        cx.listener(move |this, _, _, cx| match this.catching.take() {
+                            Some((old, _)) if old == i => cx.notify(),
+                            _ => this.catch(i, cx),
+                        }),
+                    ))
+                    .when(shown.is_some(), |line| {
+                        line.child(button("no-hotkey", "Remove").on_click(cx.listener(move |this, _, _, cx| {
+                            (this.catching, this.error) = (None, None);
+                            this.settings.hotkeys.insert(COMMANDS[i].id.into(), String::new());
+                            cx.notify();
+                        })))
+                    })
+                    .when(command.is_changed(changed), |line| {
+                        line.child(button("usual-hotkey", "Reset").on_click(cx.listener(move |this, _, _, cx| {
+                            this.catching = None;
+                            this.error = COMMANDS[i].reset(&mut this.settings.hotkeys).err();
+                            cx.notify();
+                        })))
+                    }),
+            )
+        }))
     }
 
     /// Draws the sample the way a terminal would. Nothing while the size makes no sense.
@@ -397,6 +457,15 @@ impl Render for SettingsForm {
                     line().child(short(&self.keepalive)).child(div().text_sm().child("seconds, 0 for off")),
                 ))
                 .child(row(
+                    "Lost connection",
+                    choices(
+                        "reconnect",
+                        &["Stay closed", "Reconnect"],
+                        self.settings.reconnect as usize,
+                        pick(|s, i| s.reconnect = i == 1),
+                    ),
+                ))
+                .child(row(
                     "Nagle's algorithm",
                     choices("nagle", &["Off", "On"], self.settings.nagle as usize, pick(|s, i| s.nagle = i == 1)),
                 )),
@@ -440,6 +509,7 @@ impl Render for SettingsForm {
                     }),
                 )
             })),
+            HOTKEYS => self.render_hotkeys(cx),
             _ => column()
                 .child(row(
                     "Draw with",
@@ -467,7 +537,7 @@ impl Render for SettingsForm {
             );
         super::pages(&PAGES, self.page, form, footer, window, move |i, _, cx| {
             this.update(cx, |this, cx| {
-                this.page = i;
+                (this.page, this.catching) = (i, None);
                 cx.notify();
             });
         })

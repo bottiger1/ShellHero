@@ -254,6 +254,8 @@ pub struct Settings {
     pub scrollback: usize,
     /// Zero turns keepalives off.
     pub keepalive_seconds: u32,
+    /// Connects again by itself after losing a connection.
+    pub reconnect: bool,
     /// Collect small packets instead of sending each at once.
     pub nagle: bool,
     pub drawing: Drawing,
@@ -271,6 +273,8 @@ pub struct Settings {
     /// Opens the tabs of the last time again.
     pub restore_tabs: bool,
     pub open_tabs: Vec<SavedTab>,
+    /// Keys the user changed, by what they do. Empty is none.
+    pub hotkeys: BTreeMap<String, String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -289,6 +293,7 @@ impl Default for Settings {
             font_size: 11.,
             scrollback: 10_000,
             keepalive_seconds: 30,
+            reconnect: false,
             nagle: false,
             drawing: Drawing::Automatic,
             frame_limits: Limits::default(),
@@ -300,6 +305,7 @@ impl Default for Settings {
             collapsed: Vec::new(),
             restore_tabs: false,
             open_tabs: Vec::new(),
+            hotkeys: BTreeMap::new(),
             extra: Map::new(),
         }
     }

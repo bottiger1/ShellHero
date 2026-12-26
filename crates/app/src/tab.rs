@@ -1,7 +1,10 @@
 //! One tab of a server: draws the terminal and sends it keys, mouse and pasted text, or shows the
 //! server's files.
 
-use std::{ops::Range, time::Instant};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{
     AnyWindowHandle, App, Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter,
@@ -72,6 +75,34 @@ struct FindBar {
     _changes: Subscription,
 }
 
+/// Connecting again after the connection was lost.
+struct Retry {
+    /// How often it was tried already.
+    tries: usize,
+    /// When it is tried next. Nothing while it is trying, and once it worked.
+    at: Option<Instant>,
+    _timer: Task<()>,
+}
+
+/// A connection that lasted this long was a good one.
+const GOOD: Duration = Duration::from_secs(60);
+
+/// How often it was tried since it last worked well, or nothing when it should not go on. Only a
+/// connection that worked before is made again, and only when it was lost: a wrong password or
+/// another key does not get better by itself.
+fn tries(end: &EndKind, lasted: Option<Duration>, tried: Option<usize>) -> Option<usize> {
+    match lasted {
+        _ if *end != EndKind::Lost => None,
+        Some(lasted) if lasted >= GOOD => Some(0),
+        Some(_) => Some(tried.unwrap_or(0)),
+        None => tried,
+    }
+}
+
+fn pause(tries: usize) -> Duration {
+    Duration::from_secs([2, 5, 10, 30].get(tries).copied().unwrap_or(60))
+}
+
 pub struct TabView {
     pub server: Server,
     /// Shown instead of a terminal. The connection is only for these.
@@ -82,6 +113,9 @@ pub struct TabView {
     pub tunnels: Vec<TunnelStatus>,
     /// Nothing measured yet, or not connected, is empty.
     pub link: Link,
+    /// Since when it is connected.
+    since: Option<Instant>,
+    retry: Option<Retry>,
     to: UnboundedSender<ToTab>,
     frame: Option<Box<Frame>>,
     painter: Option<Painter>,
@@ -170,6 +204,8 @@ impl TabView {
             status,
             tunnels: Vec::new(),
             link: Link::default(),
+            since: None,
+            retry: None,
             to,
             frame: None,
             painter: None,
@@ -342,6 +378,12 @@ impl TabView {
     }
 
     pub fn connect(&mut self, cx: &mut Context<Self>) {
+        self.retry = None;
+        self.start(cx);
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        self.since = None;
         let store = &Shared::get(cx).store;
         // It may have been edited since.
         if let Some(saved) = store.server(&self.server.id) {
@@ -359,6 +401,38 @@ impl TabView {
         self.changed(cx);
     }
 
+    /// Connects again in a while.
+    fn retry(&self, tries: usize, cx: &mut Context<Self>) -> Retry {
+        let at = Instant::now() + pause(tries);
+        let timer = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                let waiting = this.update(cx, |this, cx| {
+                    let now = Instant::now() >= at;
+                    if now && let Some(retry) = &mut this.retry {
+                        (retry.tries, retry.at) = (tries + 1, None);
+                        this.start(cx);
+                    }
+                    // For the seconds that are shown.
+                    cx.notify();
+                    !now
+                });
+                if !waiting.unwrap_or(false) {
+                    return;
+                }
+            }
+        });
+        Retry { tries, at: Some(at), _timer: timer }
+    }
+
+    fn stop_retrying(&mut self, cx: &mut Context<Self>) {
+        self.retry = None;
+        if self.is_open() {
+            self.session(Command::Close);
+        }
+        cx.notify();
+    }
+
     fn lose_files(&self, cx: &mut Context<Self>) {
         if let Some(files) = &self.files {
             files.update(cx, |files, cx| files.lost(cx));
@@ -371,6 +445,9 @@ impl TabView {
     }
 
     fn closed(&mut self, end: End, cx: &mut Context<Self>) {
+        let lasted = self.since.take().map(|since| since.elapsed());
+        let tries = tries(&end.kind, lasted, self.retry.take().map(|retry| retry.tries));
+        self.retry = tries.filter(|_| Shared::settings(cx).reconnect).map(|tries| self.retry(tries, cx));
         self.status = Status::Closed(end);
         self.lose_files(cx);
         self.asking = None;
@@ -402,6 +479,7 @@ impl TabView {
                 Event::Connected(c) => {
                     Self::save_host_keys(cx);
                     self.status = Status::Connected { security: c.security };
+                    self.since = Some(Instant::now());
                     if let Some(files) = &self.files {
                         let (ends, desk) = sftp::files();
                         self.session(Command::Files(desk));
@@ -859,7 +937,15 @@ impl TabView {
                     .into_any_element(),
             );
         }
+        let stop = Button::new("stop-retrying").small().label("Stop").on_click(cx.listener(|this, _, window, cx| {
+            this.stop_retrying(cx);
+            this.focus.focus(window, cx);
+        }));
+        if self.status == Status::Connecting && self.retry.is_some() && self.asking.is_none() {
+            return Some(bar.child(div().flex_1().child("Reconnecting...")).child(stop).into_any_element());
+        }
         let Status::Closed(end) = &self.status else { return None };
+        let next = self.retry.as_ref().and_then(|retry| retry.at);
         let reconnect = Button::new("reconnect").small().primary().label("Reconnect (Enter)").on_click(
             cx.listener(|this, _, window, cx| {
                 this.connect(cx);
@@ -895,7 +981,11 @@ impl TabView {
                     ))
                     .child(reconnect),
                 _ => bar
-                    .child(text.child(div().text_color(danger).child(end.message.clone())))
+                    .child(text.child(div().text_color(danger).child(end.message.clone())).children(next.map(|at| {
+                        let left = at.saturating_duration_since(Instant::now()).as_secs_f32().ceil();
+                        format!("Reconnecting in {left}s")
+                    })))
+                    .when(next.is_some(), |bar| bar.child(stop))
                     .child(reconnect),
             }
             .into_any_element(),
@@ -1019,8 +1109,8 @@ impl TabView {
                 }
                 let has_text = this.frame.as_ref().is_some_and(|f| f.has_selection);
                 m.action_context(this.focus.clone())
-                    .item(PopupMenuItem::new("Copy").action(Box::new(Copy)).disabled(!has_text))
                     .item(PopupMenuItem::new("Paste").action(Box::new(Paste)).disabled(!open))
+                    .item(PopupMenuItem::new("Copy").action(Box::new(Copy)).disabled(!has_text))
                     .separator()
                     .item(PopupMenuItem::new("Find").action(Box::new(Find)))
             })
@@ -1104,5 +1194,25 @@ impl EntityInputHandler for TabView {
 
     fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_lost_connection_is_made_again() {
+        let (short, long) = (Some(Duration::from_secs(3)), Some(GOOD));
+        assert_eq!(tries(&EndKind::Lost, long, Some(7)), Some(0));
+        // A server that hangs up at once is tried less and less often.
+        assert_eq!(tries(&EndKind::Lost, short, Some(7)), Some(7));
+        assert_eq!(tries(&EndKind::Lost, short, None), Some(0));
+        assert_eq!(tries(&EndKind::Lost, None, Some(2)), Some(2));
+        // The first try of the user.
+        assert_eq!(tries(&EndKind::Lost, None, None), None);
+        assert_eq!(tries(&EndKind::Error, None, Some(2)), None);
+        assert_eq!(tries(&EndKind::Normal, long, None), None);
+        assert_eq!([0, 3, 4, 100].map(|n| pause(n).as_secs()), [2, 30, 60, 60]);
     }
 }

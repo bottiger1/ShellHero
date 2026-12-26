@@ -5,6 +5,7 @@ pub mod errors;
 pub mod file_list;
 pub mod files;
 pub mod host_keys;
+pub mod hotkeys;
 pub mod icons;
 pub mod key_list;
 pub mod look;

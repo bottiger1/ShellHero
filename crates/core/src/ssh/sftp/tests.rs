@@ -593,6 +593,7 @@ fn times_are_only_taken_when_they_fit() {
         size: 0,
         modified: Some(modified),
         created: None,
+        mode: None,
         permissions: String::new(),
         owner: String::new(),
     };
@@ -674,4 +675,77 @@ async fn deleting_shows_how_far_it_is_and_stops() {
     let left = all(&w.there).len() as u64;
     assert!(left > 1);
     assert_eq!(left + jobs[0].done, 301);
+}
+
+#[test]
+fn a_change_of_permissions_fits_what_it_is_for() {
+    let change = |scope, run_files| Change { mask: 0o7777, bits: 0o2755, scope, run_files };
+    // Chosen or inside, folder or file.
+    let all = |c: Change| [c.mode(0o600, true, false), c.mode(0o600, false, false), c.mode(0o600, true, true), c.mode(0o600, false, true)];
+    assert_eq!(all(change(Scope::Chosen, false)), [0o2755, 0o2755, 0o600, 0o600]);
+    assert_eq!(all(change(Scope::All, false)), [0o2755, 0o2755, 0o755, 0o644]);
+    assert_eq!(all(change(Scope::All, true)), [0o2755, 0o2755, 0o755, 0o755]);
+    assert_eq!(all(change(Scope::Files, false)), [0o600, 0o2755, 0o600, 0o755]);
+    assert_eq!(all(change(Scope::Folders, false)), [0o2755, 0o600, 0o755, 0o600]);
+    // A program inside stays one, and what is not in the mask stays as it is.
+    assert_eq!(change(Scope::All, false).mode(0o4711, false, true), 0o4755);
+    assert_eq!(Change { mask: 0o020, bits: 0, scope: Scope::Chosen, run_files: false }.mode(0o1777, true, false), 0o1757);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permissions_are_changed_inside_folders_but_not_through_links() {
+    let mut modes = Arc::default();
+    let mut w = Window::open(|f| {
+        f.links = vec![("/d/link", "/other")];
+        f.not_mine = "/d/sub/theirs";
+        // Nobody can look into this one yet.
+        f.modes.lock().unwrap().insert("/d/sub".into(), 0);
+        modes = f.modes.clone();
+    })
+    .await;
+    for name in ["d/a", "d/sub/b", "d/sub/theirs", "other"] {
+        make(&w.there, name, b"");
+    }
+    let mode = |path: &str| modes.lock().unwrap().get(path).copied();
+    let change = Change { mask: 0o777, bits: 0o750, scope: Scope::All, run_files: true };
+    w.ask(Ask::Permissions { paths: vec![path("/d")], change });
+    let jobs = w.settled().await;
+    assert_eq!((jobs[0].task, &jobs[0].state), (Task::Permissions, &State::Failed("theirs: Permission denied.".into())));
+    assert_eq!(["/d", "/d/a", "/d/sub", "/d/sub/b"].map(mode), [Some(0o750); 4]);
+    assert_eq!(["/other", "/d/link", "/d/sub/theirs"].map(mode), [None; 3]);
+    assert_eq!(w.list("/d").await.unwrap().entries.iter().find(|e| e.name == "sub").unwrap().permissions, "drwxr-x---");
+
+    // Taking away the way in must not stop it halfway.
+    w.ask(Ask::Clear);
+    std::fs::remove_file(w.there.path().join("d/sub/theirs")).unwrap();
+    w.changed(Ask::Permissions { paths: vec![path("/d")], change: Change { bits: 0, ..change } }).await.unwrap();
+    assert_eq!(["/d", "/d/a", "/d/sub", "/d/sub/b"].map(mode), [Some(0); 4]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn properties_count_what_is_inside() {
+    let w = Window::open(|f| {
+        f.links = vec![("/d/link", "/d")];
+        f.modes.lock().unwrap().insert("/d/closed".into(), 0);
+    })
+    .await;
+    for (name, data) in [("d/a", "123"), ("d/sub/deep/b", "4567"), ("d/closed/c", "8")] {
+        make(&w.there, name, data.as_bytes());
+    }
+    let facts = async |path: Option<RemotePath>, folders| {
+        let (tell, mut told) = mpsc::unbounded_channel();
+        w.ask(Ask::Properties { path, folders, tell });
+        let mut facts = Vec::new();
+        while let Some(fact) = told.recv().await {
+            facts.push(fact);
+        }
+        facts
+    };
+    let found = facts(Some(path("/d")), vec![path("/d")]).await;
+    assert!(matches!(&found[0], Fact::About(a) if a.modified.is_some() && a.target.is_none()), "{found:?}");
+    // The link is counted, not followed. Its own size is 1 here.
+    assert_eq!(found.last(), Some(&Fact::Inside(Inside { files: 3, folders: 3, bytes: 8, unread: 1, done: true })));
+    let found = facts(Some(path("/d/link")), Vec::new()).await;
+    assert!(matches!(&found[..], [Fact::About(a)] if a.target == Some(path("/d"))), "{found:?}");
+    assert_eq!(facts(Some(path("/none")), Vec::new()).await, [Fact::Failed("It does not exist.".into())]);
 }

@@ -3,8 +3,8 @@
 use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
 
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, EntityId, FocusHandle, Focusable, Global, Hsla, KeyBinding,
-    KeyDownEvent, MouseButton, NoAction, Pixels, Point, Render, SharedString, Size, Subscription, Task, WeakEntity, Window,
+    AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, EntityId, FocusHandle, Focusable, Global, Hsla,
+    KeyDownEvent, MouseButton, Pixels, Point, Render, SharedString, Size, Subscription, Task, WeakEntity, Window,
     WindowBounds, WindowOptions, actions,
     assets::IconName as Lucide,
     component::{
@@ -23,7 +23,7 @@ use sshtabs_core::{APP_NAME, store::{SavedTab, Server, TabKind, clean_folder, ne
 use crate::{
     dialogs::{self, line, master::Unlock}, host_keys::HostKeys, icons::{Art, ArtButton as _}, key_list::{self, KeyList}, look, overview, platform,
     shared::{self, Notice, Shared},
-    tab::{self, Status, TabEvent, TabView},
+    tab::{Status, TabEvent, TabView},
     tunnels,
 };
 
@@ -31,27 +31,6 @@ actions!(
     sshtabs,
     [CloseTab, NextTab, PreviousTab, Bigger, Smaller, NormalSize]
 );
-
-pub fn init(cx: &mut App) {
-    let terminal = Some("Terminal");
-    cx.bind_keys([
-        // The component library uses these keys itself; in a terminal they go to the server.
-        KeyBinding::new("tab", NoAction, terminal),
-        KeyBinding::new("shift-tab", NoAction, terminal),
-        KeyBinding::new("shift-f10", NoAction, terminal),
-        KeyBinding::new("ctrl-shift-c", tab::Copy, terminal),
-        KeyBinding::new("ctrl-shift-v", tab::Paste, terminal),
-        KeyBinding::new("ctrl-shift-f", tab::Find, None),
-        KeyBinding::new("escape", tab::FindClose, Some("FindBar")),
-        KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
-        KeyBinding::new("ctrl-shift-w", CloseTab, None),
-        KeyBinding::new("ctrl-=", Bigger, None),
-        KeyBinding::new("ctrl-+", Bigger, None),
-        KeyBinding::new("ctrl--", Smaller, None),
-        KeyBinding::new("ctrl-0", NormalSize, None),
-    ]);
-}
 
 enum OpenTab {
     /// Always there.
