@@ -21,7 +21,7 @@ use gpui_kit::{
 use sshtabs_core::store::{Server, clean_folder, new_id};
 
 use crate::{
-    dialogs::{self, line, master::Unlock}, host_keys::HostKeys, key_list::{self, KeyList}, look, overview, platform,
+    dialogs::{self, line, master::Unlock}, files::FilesView, host_keys::HostKeys, key_list::{self, KeyList}, look, overview, platform,
     shared::{self, Notice, Shared},
     tab::{self, Status, TabEvent, TabView},
     tunnels,
@@ -61,6 +61,8 @@ enum OpenTab {
     Keys(Entity<KeyList>),
     HostKeys(Entity<HostKeys>),
     Terminal { view: Entity<TabView>, _events: Subscription },
+    /// The files of a terminal's server.
+    Files { page: Entity<FilesView>, _events: [Subscription; 2] },
 }
 
 impl OpenTab {
@@ -272,19 +274,30 @@ impl Workspace {
                 }
             }),
         ];
+        cx.on_release(|this, cx| {
+            for view in this.terminals() {
+                view.update(cx, |view, cx| view.end(cx));
+            }
+        })
+        .detach();
         let here = (window.window_handle(), cx.weak_entity());
         let windows = &mut cx.default_global::<Windows>().0;
         windows.retain(|w| w.1.upgrade().is_some());
         windows.push(here);
         let (this, asking) = (cx.weak_entity(), Rc::new(Cell::new(false)));
         window.on_window_should_close(cx, move |window, cx| {
-            let open = this
-                .read_with(cx, |this, cx| this.terminals().filter(|t| t.read(cx).is_open()).count())
-                .unwrap_or(0);
-            if open == 0 {
+            let (open, busy) = this
+                .read_with(cx, |this, cx| {
+                    let busy = |t: &OpenTab| matches!(t, OpenTab::Files { page, .. } if page.read(cx).is_busy());
+                    (this.terminals().filter(|t| t.read(cx).is_open()).count(), this.tabs.iter().any(busy))
+                })
+                .unwrap_or_default();
+            if open == 0 && !busy {
                 return true;
             }
-            let text = if open == 1 {
+            let text = if busy {
+                "Files are still being copied. Closing the window stops that and disconnects its tabs.".to_string()
+            } else if open == 1 {
                 "One tab is connected. Closing the window disconnects it.".to_string()
             } else {
                 format!("{open} tabs are connected. Closing the window disconnects them.")
@@ -367,6 +380,43 @@ impl Workspace {
         self.select(index, window, cx);
     }
 
+    /// The tab with this terminal's files, if there is one.
+    fn files_of(&self, view: &Entity<TabView>, cx: &App) -> Option<usize> {
+        self.tabs.iter().position(|t| matches!(t, OpenTab::Files { page, .. } if page.read(cx).is_for(view)))
+    }
+
+    fn open_files(&mut self, view: &Entity<TabView>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.files_of(view, cx) {
+            return self.select(i, window, cx);
+        }
+        for (handle, other) in others(cx.entity_id(), cx) {
+            if let Some(i) = other.read(cx).files_of(view, cx) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    other.update(cx, |other, cx| other.select(i, window, cx));
+                });
+                return;
+            }
+        }
+        let page = cx.new(|cx| FilesView::new(view, window, cx));
+        let id = page.entity_id();
+        let events = [
+            cx.observe(&page, |_, _, cx| cx.notify()),
+            // Its terminal was closed.
+            cx.subscribe_in(view, window, move |this, _, e: &TabEvent, window, cx| {
+                let TabEvent::Gone = e else { return };
+                let here = |t: &OpenTab| matches!(t, OpenTab::Files { page, .. } if page.entity_id() == id);
+                if let Some(i) = this.tabs.iter().position(here) {
+                    this.remove(i, window, cx);
+                }
+            }),
+        ];
+        // Beside its terminal.
+        let at = self.tabs.iter().position(|t| t.view() == Some(view)).map_or(self.tabs.len(), |i| i + 1);
+        self.tabs.insert(at, OpenTab::Files { page, _events: events });
+        self.select(at, window, cx);
+    }
+
     pub fn show(&mut self, view: &Entity<TabView>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.tabs.iter().position(|t| t.view() == Some(view)) {
             return self.select(i, window, cx);
@@ -394,7 +444,7 @@ impl Workspace {
             }
             // Hidden tabs do not show it.
             TabEvent::Measured if this.active() == Some(&view) => cx.notify(),
-            TabEvent::Measured => {}
+            TabEvent::Measured | TabEvent::Gone => {}
         });
         self.tabs.push(OpenTab::Terminal { view, _events: events });
         self.select(self.tabs.len() - 1, window, cx);
@@ -447,6 +497,10 @@ impl Workspace {
                     list.take_focus(window, cx);
                 });
             }
+            Some(OpenTab::Files { page, .. }) => {
+                window.set_window_title(&format!("{} - SshTabs", page.read(cx).title()));
+                page.update(cx, |page, cx| page.take_focus(window, cx));
+            }
             other => {
                 let title = if let Some(OpenTab::Keys(_)) = other { "Keys - SshTabs" } else { "Tunnels - SshTabs" };
                 window.set_window_title(title);
@@ -470,9 +524,16 @@ impl Workspace {
         }
         let (this, view) = (cx.entity(), view.clone());
         let name = view.read(cx).title();
+        let busy = |t: &OpenTab| matches!(t, OpenTab::Files { page, .. } if page.read(cx).is_for(&view) && page.read(cx).is_busy());
+        let copying = self.tabs.iter().any(busy)
+            || others(cx.entity_id(), cx).iter().any(|(_, other)| other.read(cx).tabs.iter().any(busy));
         dialogs::confirm(
             format!("Close {name}?"),
-            "This tab is connected. Closing it ends the session and its tunnels.",
+            if copying {
+                "Files are still being copied. Closing this tab stops that and ends the session and its tunnels."
+            } else {
+                "This tab is connected. Closing it ends the session and its tunnels."
+            },
             "Close",
             window,
             cx,
@@ -481,6 +542,12 @@ impl Workspace {
     }
 
     fn close_now(&mut self, view: &Entity<TabView>, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_out(view, window, cx);
+        view.update(cx, |view, cx| view.end(cx));
+    }
+
+    /// Removes a tab without ending it.
+    fn take_out(&mut self, view: &Entity<TabView>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.tabs.iter().position(|t| t.view() == Some(view)) {
             self.remove(i, window, cx);
         }
@@ -491,6 +558,19 @@ impl Workspace {
         match self.tabs.get(i) {
             Some(OpenTab::Terminal { view, .. }) => self.close(&view.clone(), window, cx),
             Some(OpenTab::Tunnels | OpenTab::Keys(_) | OpenTab::HostKeys(_)) => self.remove(i, window, cx),
+            Some(OpenTab::Files { page, .. }) if page.read(cx).is_busy() => {
+                let (this, id) = (cx.entity(), page.entity_id());
+                let text = "Files are still being copied. Closing this tab stops that.";
+                dialogs::confirm(format!("Close {}?", page.read(cx).title()), text, "Close", window, cx, move |window, cx| {
+                    this.update(cx, |this, cx| {
+                        let here = |t: &OpenTab| matches!(t, OpenTab::Files { page, .. } if page.entity_id() == id);
+                        if let Some(i) = this.tabs.iter().position(here) {
+                            this.remove(i, window, cx);
+                        }
+                    });
+                });
+            }
+            Some(OpenTab::Files { .. }) => self.remove(i, window, cx),
             Some(OpenTab::Servers) | None => {}
         }
     }
@@ -500,7 +580,8 @@ impl Workspace {
         let active = if i < self.active { self.active - 1 } else { self.active };
         self.select(active, window, cx);
         Self::tell_others(cx);
-        if self.for_tab && self.terminals().next().is_none() {
+        let empty = !self.tabs.iter().any(|t| matches!(t, OpenTab::Terminal { .. } | OpenTab::Files { .. }));
+        if self.for_tab && empty {
             window.remove_window();
         }
     }
@@ -552,7 +633,7 @@ impl Workspace {
         let leave = {
             let view = view.clone();
             move |cx: &mut App| {
-                let _ = here.update(cx, |_, window, cx| this.update(cx, |this, cx| this.close_now(&view, window, cx)));
+                let _ = here.update(cx, |_, window, cx| this.update(cx, |this, cx| this.take_out(&view, window, cx)));
             }
         };
         // Both windows change, and this one is in use until now.
@@ -622,6 +703,7 @@ impl Workspace {
                     };
                     (view.title(), Sign::Dot(color))
                 }
+                OpenTab::Files { page, .. } => (page.read(cx).title(), Sign::Icon(Lucide::Folder)),
                 OpenTab::Servers => ("Servers".into(), Sign::Icon(Lucide::Server)),
                 OpenTab::Tunnels => ("Tunnels".into(), Sign::Icon(Lucide::Cable)),
                 OpenTab::Keys(_) => ("Keys".into(), Sign::Icon(Lucide::KeyRound)),
@@ -824,6 +906,7 @@ impl Workspace {
             (None, Some(Status::Closed(_))) => line().child("Not connected"),
             _ => line(),
         };
+        let files = self.active().filter(|v| matches!(v.read(cx).status, Status::Connected { .. })).cloned();
         let tunnels = view.map(|v| tunnels::summary(&v.tunnels).unwrap_or_else(|| "Tunnels".into()));
         let place = view.map(|v| {
             let address: SharedString = overview::host_port(&v.server).into();
@@ -865,6 +948,11 @@ impl Workspace {
                         cx.notify();
                     },
                 ))
+            }))
+            .children(files.map(|view| {
+                Button::new("files").ghost().xsmall().label("Files").on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_files(&view, window, cx);
+                }))
             }))
             .children(place)
             .children(security.map(|(server, security)| {
@@ -1044,7 +1132,7 @@ fn drop_zone(this: &Entity<Workspace>, place: Place, top: f32, height: f32) -> g
 fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> PopupMenu {
     let view = match this.read(cx).tabs.get(i) {
         Some(OpenTab::Terminal { view, .. }) => view.clone(),
-        Some(OpenTab::Tunnels | OpenTab::Keys(_) | OpenTab::HostKeys(_)) => {
+        Some(OpenTab::Tunnels | OpenTab::Keys(_) | OpenTab::HostKeys(_) | OpenTab::Files { .. }) => {
             let this = this.clone();
             return menu.item(PopupMenuItem::new("Close").on_click(move |_, window, cx| {
                 this.update(cx, |this, cx| this.close_at(i, window, cx));
@@ -1057,7 +1145,9 @@ fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> Po
     let server = tab.server.clone();
     let only = this.read(cx).for_tab && this.read(cx).terminals().count() == 1;
     let (rename, again, close) = (view.clone(), view.clone(), view);
+    let connected = matches!(tab.status, Status::Connected { .. });
     let (copy, out, shown) = (this.clone(), this.clone(), this.clone());
+    let (files, of) = (this.clone(), rename.clone());
     let this = this.clone();
     let address = overview::host_port(&server);
     menu.item(PopupMenuItem::new("Reconnect").on_click(move |_, window, cx| {
@@ -1069,6 +1159,10 @@ fn tab_menu(this: &Entity<Workspace>, i: usize, menu: PopupMenu, cx: &App) -> Po
     .item(PopupMenuItem::new("Duplicate").on_click({
         let server = server.clone();
         move |_, window, cx| copy.update(cx, |this, cx| this.open(server.clone(), window, cx))
+    }))
+    .item(PopupMenuItem::new("Files").disabled(!connected).on_click(move |_, window, cx| {
+        let (this, view) = (files.clone(), of.clone());
+        window.defer(cx, move |window, cx| this.update(cx, |this, cx| this.open_files(&view, window, cx)));
     }))
     .item(PopupMenuItem::new("Rename...").on_click(move |_, window, cx| {
         let (view, title) = (rename.clone(), rename.read(cx).title());
@@ -1239,6 +1333,7 @@ impl Render for Workspace {
             Some(OpenTab::Terminal { view, .. }) => area.child(view.clone()),
             Some(OpenTab::Keys(form)) => area.child(form.clone()),
             Some(OpenTab::HostKeys(list)) => area.child(list.clone()),
+            Some(OpenTab::Files { page, .. }) => area.child(page.clone()),
             Some(OpenTab::Tunnels) => {
                 let mut tabs: Vec<_> = self.terminals().cloned().collect();
                 for (_, other) in others(cx.entity_id(), cx) {

@@ -48,6 +48,8 @@ pub enum TabEvent {
     Changed,
     /// Only the ping or packet loss did.
     Measured,
+    /// The tab was closed for good.
+    Gone,
 }
 
 enum Asking {
@@ -301,6 +303,15 @@ impl TabView {
         let field = |p: &(String, Entity<InputState>)| p.1.focus_handle(cx).is_focused(window);
         self.focus.is_focused(window)
             || matches!(&self.asking, Some(Asking::Prompts { prompts, .. }) if prompts.iter().any(field))
+    }
+
+    /// Ends the connection. A menu that was used last may keep the tab itself in memory.
+    pub fn end(&mut self, cx: &mut Context<Self>) {
+        // The thread ends when nobody can send to it any more.
+        (self.to, _) = tokio::sync::mpsc::unbounded_channel();
+        self._receive = Task::ready(());
+        self.closed(End { kind: EndKind::Normal, message: "Closed.".into() }, cx);
+        cx.emit(TabEvent::Gone);
     }
 
     pub fn session(&self, command: Command) {

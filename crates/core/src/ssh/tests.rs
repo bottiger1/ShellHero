@@ -12,7 +12,7 @@ use tokio::{io::AsyncReadExt, net::TcpListener, task::AbortHandle};
 use super::*;
 use crate::{keys, store::TunnelKind};
 
-const PASSWORD: &str = "pw-in-test";
+pub(crate) const PASSWORD: &str = "pw-in-test";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Shell {
@@ -42,6 +42,7 @@ pub(crate) struct Setup {
     pub ignore_forwards: bool,
     pub ask: Ask,
     pub shell: Shell,
+    pub files: Option<file_server::Setup>,
 }
 
 impl Default for Setup {
@@ -54,6 +55,7 @@ impl Default for Setup {
             ignore_forwards: false,
             ask: Ask::Password,
             shell: Shell::Echo,
+            files: None,
         }
     }
 }
@@ -96,7 +98,7 @@ impl TestServer {
         let (seen2, connections2) = (seen.clone(), connections.clone());
         let task = tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
-                let peer = Peer { setup: setup.clone(), seen: seen2.clone(), step: 0, forwards: Vec::new(), shell: None };
+                let peer = Peer { setup: setup.clone(), seen: seen2.clone(), step: 0, forwards: Vec::new(), shell: None, opened: None };
                 let config = config.clone();
                 // Goes through a pipe so a test can cut the connection.
                 connections2.lock().unwrap().spawn(async move {
@@ -116,7 +118,7 @@ impl TestServer {
         self.connections.lock().unwrap().abort_all();
     }
 
-    fn seen(&self) -> Vec<String> {
+    pub fn seen(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
     }
 }
@@ -127,6 +129,8 @@ struct Peer {
     step: usize,
     forwards: Vec<(u32, AbortHandle)>,
     shell: Option<ChannelId>,
+    /// The latest session, until it is known what it is for.
+    opened: Option<Channel<server::Msg>>,
 }
 
 impl Peer {
@@ -181,9 +185,21 @@ impl server::Handler for Peer {
         })
     }
 
-    async fn channel_open_session(&mut self, _: Channel<server::Msg>, reply: ChannelOpenHandle, _: &mut server::Session) -> Result<(), Self::Error> {
+    async fn channel_open_session(&mut self, channel: Channel<server::Msg>, reply: ChannelOpenHandle, _: &mut server::Session) -> Result<(), Self::Error> {
+        self.opened = Some(channel);
         reply.accept().await;
         Ok(())
+    }
+
+    async fn subsystem_request(&mut self, id: ChannelId, name: &str, session: &mut server::Session) -> Result<(), Self::Error> {
+        match (&self.setup.files, self.opened.take()) {
+            (Some(files), Some(channel)) if name == "sftp" => {
+                session.channel_success(id)?;
+                russh_sftp::server::run(channel.into_stream(), file_server::FileServer::new(files.clone())).await;
+                Ok(())
+            }
+            _ => session.channel_failure(id),
+        }
     }
 
     async fn pty_request(&mut self, channel: ChannelId, term: &str, cols: u32, rows: u32, _: u32, _: u32, _: &[(russh::Pty, u32)], session: &mut server::Session) -> Result<(), Self::Error> {
@@ -193,6 +209,7 @@ impl server::Handler for Peer {
 
     async fn shell_request(&mut self, channel: ChannelId, session: &mut server::Session) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
+        self.opened = None;
         self.shell = Some(channel);
         if self.setup.shell == Shell::Flood {
             let handle = session.handle();

@@ -11,7 +11,7 @@ gpui_renderer_d3d11.workspace = true
 log = "0.4"
 raw-window-handle = "0.6"
 tokio.workspace = true
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_SystemInformation", "Win32_System_Time", "Win32_UI_WindowsAndMessaging"] }
 zeroize.workspace = true
 
 [dev-dependencies]
@@ -20,3 +20,4 @@ anyhow.workspace = true
 async-channel = "2"
 portable-pty = "0.9"
 russh.workspace = true
+russh-sftp.workspace = true

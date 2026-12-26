@@ -345,18 +345,25 @@ pub fn pick_file(
     cx: &mut App,
     picked: impl FnOnce(PathBuf, &mut Window, &mut App) + 'static,
 ) {
-    let paths = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
-        multiple: false,
-        prompt: None,
+    let options = PathPromptOptions { files: true, directories: false, multiple: false, prompt: None };
+    pick_paths(options, window, cx, |paths, window, cx| {
+        if let Some(path) = paths.into_iter().next() {
+            picked(path, window, cx);
+        }
     });
+}
+
+pub fn pick_paths(
+    options: PathPromptOptions,
+    window: &mut Window,
+    cx: &mut App,
+    picked: impl FnOnce(Vec<PathBuf>, &mut Window, &mut App) + 'static,
+) {
+    let paths = cx.prompt_for_paths(options);
     window
         .spawn(cx, async move |cx| {
-            if let Ok(Ok(Some(paths))) = paths.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = cx.update(|window, cx| picked(path, window, cx));
+            if let Ok(Ok(Some(paths))) = paths.await {
+                let _ = cx.update(|window, cx| picked(paths, window, cx));
             }
         })
         .detach();

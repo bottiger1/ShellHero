@@ -5,10 +5,11 @@ use sshtabs_core::term::Rgb;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND},
+        Foundation::{COLORREF, FILETIME, HWND, SYSTEMTIME},
         Graphics::Dwm::{
             DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
         },
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
         UI::WindowsAndMessaging::{
             IDYES, IsIconic, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
         },
@@ -38,6 +39,21 @@ pub fn color_title_bar(window: &Window, bar: Rgb, text: Rgb, dark: bool) {
     set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark.into());
     set(DWMWA_CAPTION_COLOR, color(bar));
     set(DWMWA_TEXT_COLOR, color(text));
+}
+
+/// A time in seconds since 1970, as the clock on this PC showed it.
+pub fn local_time(seconds: u32) -> Option<String> {
+    // Windows counts tenths of microseconds since 1601.
+    let ticks = (u64::from(seconds) + 11_644_473_600) * 10_000_000;
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: all of these live until the calls return.
+    unsafe {
+        FileTimeToSystemTime(&file, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    let t = local;
+    Some(format!("{}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute))
 }
 
 /// A plain Windows message, for when the app's own window is not open.

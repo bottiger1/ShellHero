@@ -4,11 +4,13 @@ mod auth;
 mod kex;
 pub mod known_hosts;
 mod link;
+pub mod sftp;
 mod socks;
 mod tunnel;
 
 use std::{
-    os::windows::io::AsSocket as _,
+    net::SocketAddr,
+    os::windows::io::{AsSocket as _, OwnedSocket},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -269,6 +271,8 @@ pub enum Command {
     StopTunnel(u64),
     AddTunnel(Tunnel),
     RemoveTunnel(u64),
+    /// Gives a window access to the server's files.
+    Files(sftp::Desk),
     Close,
 }
 
@@ -557,17 +561,22 @@ async fn while_alive<T>(alive: &watch::Receiver<()>, work: impl Future<Output = 
         .unwrap_or_else(|_| Err(End::error(LOST)))
 }
 
-async fn session(
-    options: Options,
-    mut commands: mpsc::UnboundedReceiver<Command>,
-    events: &Events,
-    shared: &SharedRef,
-) -> Result<End, End> {
-    #[cfg(test)]
-    assert!(!options.panic, "test panic");
-    // Dropped with this function, which ends everything belonging to the connection.
-    let mut background = JoinSet::new();
+/// A connection that is logged in.
+struct Line {
+    handle: client::Handle<Client>,
+    alive: watch::Receiver<()>,
+    remotes: tunnel::Remotes,
+    notes: mpsc::UnboundedSender<(u64, String)>,
+    notes_in: mpsc::UnboundedReceiver<(u64, String)>,
+    /// The network connection and where it goes, for measuring it.
+    measured: Option<OwnedSocket>,
+    server: Option<SocketAddr>,
+    typed: auth::Typed,
+    user: String,
+}
 
+/// Connects and logs in. The connection ends with `background`.
+async fn dial(options: &Options, background: &mut JoinSet<()>, events: &Events, shared: &SharedRef) -> Result<Line, End> {
     let known = options.known_hosts.algorithms(&options.host, options.port);
     let preferred = kex::preferred(options.post_quantum, &known, &options.rejected).map_err(|what| {
         End::error(format!("Settings reject every {what} method that could be used for this server. Allow one to connect."))
@@ -584,7 +593,7 @@ async fn session(
             .to_owned();
     }
 
-    let socket = open_socket(&options).await?;
+    let socket = open_socket(options).await?;
     let _ = socket.set_nodelay(!options.nagle);
     // A second handle to the same connection. Both are closed when this function ends.
     let measured = socket.as_socket().try_clone_to_owned().ok();
@@ -612,7 +621,7 @@ async fn session(
     config.keepalive_interval = options.keepalive;
     config.keepalive_max = 3;
     let remotes = tunnel::Remotes::default();
-    let (notes, mut notes_in) = mpsc::unbounded_channel();
+    let (notes, notes_in) = mpsc::unbounded_channel();
     let client = Client {
         host: options.host.clone(),
         port: options.port,
@@ -663,6 +672,46 @@ async fn session(
         passphrase: options.passphrase.clone(),
     };
     let typed = while_alive(&alive, auth::log_in(&mut handle, login, events)).await?;
+    Ok(Line { handle, alive, remotes, notes, notes_in, measured, server, typed, user })
+}
+
+/// Gives a window the server's files, over a connection of their own: on a shared one, everything
+/// typed in the shell waits behind the file being copied.
+async fn serve_files(options: Options, tab: (Arc<client::Handle<Client>>, watch::Receiver<()>), desk: sftp::Desk) {
+    // Nobody answers its questions, so a login that has any fails. The tab's own connection
+    // has to do then.
+    let (out, _) = mpsc::channel(1);
+    let events = Events { out, asking: Arc::default() };
+    let (shared, mut background) = (SharedRef::default(), JoinSet::new());
+    let dialed = tokio::time::timeout(CONNECT_TIMEOUT, dial(&options, &mut background, &events, &shared)).await;
+    let (handle, alive) = match dialed {
+        Ok(Ok(line)) => (Arc::new(line.handle), line.alive),
+        _ => {
+            background.abort_all();
+            tab
+        }
+    };
+    sftp::run(handle, alive, desk).await;
+}
+
+async fn session(
+    options: Options,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    events: &Events,
+    shared: &SharedRef,
+) -> Result<End, End> {
+    #[cfg(test)]
+    assert!(!options.panic, "test panic");
+    // Dropped with this function, which ends everything belonging to the connection.
+    let mut background = JoinSet::new();
+    let line = dial(&options, &mut background, events, shared).await?;
+    let Line { handle, alive, remotes, notes, mut notes_in, measured, server, typed, user } = line;
+    // The same login again, with what the user typed.
+    let again = Options {
+        user: user.clone(),
+        password: typed.password.clone().or_else(|| options.password.clone()),
+        ..options.clone()
+    };
 
     let channel = handle.channel_open_session().await?;
     let (mut reader, writer) = channel.split();
@@ -779,11 +828,17 @@ async fn session(
                 tunnels.start(id).await;
             }
             Command::RemoveTunnel(id) => tunnels.remove(id).await,
+            Command::Files(desk) => {
+                background.spawn(serve_files(again.clone(), (handle.clone(), alive.clone()), desk));
+                continue;
+            }
             Command::Close => return Ok(End::normal("Closed.")),
         }
         events.send(Event::Tunnels(tunnels.statuses())).await?;
     }
 }
 
+#[cfg(test)]
+mod file_server;
 #[cfg(test)]
 pub(crate) mod tests;

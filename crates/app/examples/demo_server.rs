@@ -18,6 +18,9 @@ use russh::{
 use sshtabs_core::store::{PqMode, Secret, Server, Store, Theme, Tunnel, built_in, new_id};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "../../core/src/ssh/file_server.rs"]
+mod file_server;
+
 struct Shell {
     input: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
@@ -27,6 +30,9 @@ struct Peer {
     password: Arc<str>,
     size: PtySize,
     shells: HashMap<ChannelId, Shell>,
+    files: Arc<PathBuf>,
+    /// The latest session, until it is known what it is for.
+    opened: Option<Channel<Msg>>,
 }
 
 impl server::Handler for Peer {
@@ -38,11 +44,27 @@ impl server::Handler for Peer {
 
     async fn channel_open_session(
         &mut self,
-        _: Channel<Msg>,
+        channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.opened = Some(channel);
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(&mut self, id: ChannelId, name: &str, session: &mut Session) -> Result<(), Self::Error> {
+        let Some(channel) = self.opened.take().filter(|_| name == "sftp") else { return session.channel_failure(id) };
+        session.channel_success(id)?;
+        let setup = file_server::Setup {
+            root: self.files.to_path_buf(),
+            links: vec![("/current", "/site"), ("/broken", "/nowhere")],
+            // Slow enough to see the progress.
+            slow: Duration::from_millis(15),
+            posix_rename: true,
+            ..Default::default()
+        };
+        russh_sftp::server::run(channel.into_stream(), file_server::FileServer::new(setup)).await;
         Ok(())
     }
 
@@ -85,6 +107,7 @@ impl server::Handler for Peer {
                 handle.close(channel).await
             });
         });
+        self.opened = None;
         self.shells.insert(channel, Shell { input, master: pty.master });
         session.channel_success(channel)
     }
@@ -136,7 +159,7 @@ impl server::Handler for Peer {
 }
 
 /// Serves on a free port and returns it.
-async fn serve(password: Arc<str>, classical: bool) -> u16 {
+async fn serve(password: Arc<str>, files: Arc<PathBuf>, classical: bool) -> u16 {
     let mut config = server::Config::default();
     config.keys = vec![PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).expect("make a host key")];
     config.auth_rejection_time = Duration::from_millis(100);
@@ -149,7 +172,7 @@ async fn serve(password: Arc<str>, classical: bool) -> u16 {
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let size = PtySize { cols: 80, rows: 24, pixel_width: 0, pixel_height: 0 };
-            let peer = Peer { password: password.clone(), size, shells: HashMap::new() };
+            let peer = Peer { password: password.clone(), size, shells: HashMap::new(), files: files.clone(), opened: None };
             let config = config.clone();
             tokio::spawn(async move {
                 if let Ok(session) = server::run_stream(config, socket, peer).await {
@@ -165,8 +188,13 @@ async fn serve(password: Arc<str>, classical: bool) -> u16 {
 async fn main() {
     let folder = PathBuf::from(std::env::args().nth(1).expect("give an empty folder"));
     let password: Arc<str> = format!("{}{}", new_id(), new_id()).into();
-    let modern = serve(password.clone(), false).await;
-    let old = serve(password.clone(), true).await;
+    let files = Arc::new(folder.join("files"));
+    std::fs::create_dir_all(files.join("site/images")).expect("make the files");
+    std::fs::write(files.join("site/index.html"), "<h1>Hello</h1>").expect("make the files");
+    std::fs::write(files.join("notes.txt"), "Some notes").expect("make the files");
+    std::fs::write(files.join("backup.tar"), vec![1; 30_000_000]).expect("make the files");
+    let modern = serve(password.clone(), files.clone(), false).await;
+    let old = serve(password.clone(), files, true).await;
 
     let secret = Secret::new(&password).expect("encrypt the password");
     let server = |name: &str, folder: &str, port| Server {
