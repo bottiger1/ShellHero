@@ -12,7 +12,7 @@ use tokio::{io::AsyncReadExt, net::TcpListener, task::AbortHandle};
 use super::*;
 use crate::{keys, store::TunnelKind};
 
-pub(crate) const PASSWORD: &str = "pw-in-test";
+const PASSWORD: &str = "pw-in-test";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Shell {
@@ -118,7 +118,7 @@ impl TestServer {
         self.connections.lock().unwrap().abort_all();
     }
 
-    pub fn seen(&self) -> Vec<String> {
+    fn seen(&self) -> Vec<String> {
         self.seen.lock().unwrap().clone()
     }
 }

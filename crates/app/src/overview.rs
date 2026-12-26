@@ -140,7 +140,7 @@ fn group(workspace: &Entity<Workspace>, i: usize, g: Group<Entity<TabView>>, cx:
         None => {
             let id = g.server.id.clone();
             Button::new("connect").small().outline().label("Connect").on_click(move |_, window, cx| {
-                this.update(cx, |this, cx| this.open_saved(&id, window, cx));
+                this.update(cx, |this, cx| this.open_saved(&id, false, window, cx));
             })
         }
     };

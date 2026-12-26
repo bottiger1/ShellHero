@@ -1,4 +1,4 @@
-//! Browsing and copying files over a connection that is already open.
+//! Browsing and copying files over a connection that is only for that.
 //!
 //! The window sends [`Ask`] messages and gets [`Told`] back. Copying happens one job at a time,
 //! while folders can still be opened. Nothing that exists is replaced without being told to.
@@ -7,6 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     io,
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -15,13 +16,16 @@ use std::{
     time::Duration,
 };
 
-use russh::{ChannelMsg, client::Handle};
+use russh::{
+    ChannelMsg, ChannelStream,
+    client::{self, Handle},
+};
 use russh_sftp::{
-    client::{Config, SftpSession, error::Error, fs::Metadata},
-    protocol::{FileAttributes, OpenFlags, SftpString, StatusCode},
+    client::{Config, RawSftpSession, SftpSession, error::Error, fs::Metadata},
+    protocol::{FileAttributes, Name, OpenFlags, SftpString, StatusCode},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::{mpsc, watch},
     task::JoinSet,
 };
@@ -47,6 +51,10 @@ pub enum Ask {
     /// What to do about files that exist, for a job in [`State::Exists`].
     Decide { id: u64, replace: bool },
     Stop(u64),
+    /// Gets one file, to be changed on this PC. The number comes back with the answer.
+    Fetch { path: RemotePath, to: PathBuf, ticket: u64 },
+    /// Puts a changed file back, if the one on the server is still as expected. None is no file.
+    Save { from: PathBuf, to: RemotePath, expected: Option<Stamp>, ticket: u64 },
     /// Forgets the jobs that ended.
     Clear,
 }
@@ -57,8 +65,26 @@ pub enum Told {
     /// A change on the server was made, or not.
     Changed(Result<(), String>),
     Jobs(Vec<Job>),
+    Fetched { ticket: u64, result: Result<Stamp, String> },
+    Saved { ticket: u64, result: Result<Saved, String> },
+    /// The first message, for reading files from outside the window.
+    Ready(Source),
     /// The server has no file access. Nothing comes after this.
     Refused(String),
+}
+
+/// Tells one version of a file on the server from another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub size: u64,
+    pub modified: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Saved {
+    Done(Stamp),
+    /// Nothing was written, because this is there now.
+    Changed(Option<Stamp>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,9 +109,15 @@ pub struct Entry {
     /// For a link, of what it leads to.
     pub kind: Kind,
     pub link: bool,
+    /// A link that leads nowhere.
+    pub broken: bool,
     pub size: u64,
     /// Seconds since 1970.
     pub modified: Option<u32>,
+    /// Such as "drwxr-xr-x". Empty when the server does not say, like the owner.
+    pub permissions: String,
+    /// Such as "root:root", or numbers.
+    pub owner: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,16 +170,15 @@ pub fn files() -> (Files, Desk) {
     (Files { asks, told }, Desk { asks: asked, told: tell })
 }
 
-/// Text from the server without anything that could make it look like something else.
+/// Whether a character can make a name look like another one, such as by turning its end around.
+fn disguises(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// A name without anything that could make it look like something else.
 pub fn shown(name: &[u8]) -> String {
-    String::from_utf8_lossy(name)
-        .chars()
-        .map(|c| match c {
-            c if c.is_control() => char::REPLACEMENT_CHARACTER,
-            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => char::REPLACEMENT_CHARACTER,
-            c => c,
-        })
-        .collect()
+    let name = String::from_utf8_lossy(name);
+    name.chars().map(|c| if disguises(c) { char::REPLACEMENT_CHARACTER } else { c }).collect()
 }
 
 fn last(path: &[u8]) -> &[u8] {
@@ -158,6 +189,11 @@ fn last(path: &[u8]) -> &[u8] {
 /// The name at the end of a path, safe to show.
 pub fn name_of(path: &RemotePath) -> String {
     shown(last(path.as_bytes()))
+}
+
+/// The name at the end of a path, safe as the name of a file on this PC.
+pub fn local_name_of(path: &RemotePath) -> String {
+    local_name(last(path.as_bytes()))
 }
 
 /// The folder a path is in. The top is in itself.
@@ -175,7 +211,7 @@ pub fn parent(path: &RemotePath) -> RemotePath {
 fn local_name(name: &[u8]) -> String {
     let name: String = String::from_utf8_lossy(name)
         .chars()
-        .map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .map(|c| if disguises(c) || "<>:\"/\\|?*".contains(c) { '_' } else { c })
         .collect();
     // Windows drops these, which would make it another name.
     let name = name.trim_end_matches(['.', ' ']);
@@ -198,6 +234,7 @@ fn say(e: &Error) -> String {
                 text => format!("The server says: {text}"),
             },
         },
+        Error::Limited(why) => why.clone(),
         Error::Timeout => "The server did not answer.".into(),
         Error::IO(_) | Error::UnexpectedBehavior(_) => "The connection was lost.".into(),
         e => format!("{e}."),
@@ -215,8 +252,18 @@ fn say_io(e: &io::Error) -> String {
 #[derive(Debug)]
 enum Halt {
     Stopped,
-    Exists(Vec<String>),
+    /// By name, and all the places that may be replaced if the user agrees.
+    Exists(Vec<String>, Places),
     Failed(String),
+}
+
+impl Halt {
+    fn text(self) -> String {
+        match self {
+            Halt::Failed(why) => why,
+            _ => "Stopped.".into(),
+        }
+    }
 }
 
 impl From<Error> for Halt {
@@ -239,8 +286,93 @@ fn about<T>(name: impl std::fmt::Display, result: Result<T, Halt>) -> Result<T, 
     })
 }
 
-async fn open(handle: &Handle<Client>) -> Result<SftpSession, String> {
-    const REFUSED: &str = "This server does not offer files over SSH (SFTP).";
+const REFUSED: &str = "This server does not offer files over SSH (SFTP).";
+
+/// The server's files.
+struct Server {
+    files: SftpSession,
+    /// For reading folders bit by bit. The other one takes in all of a folder, however large the
+    /// server makes it.
+    folders: RawSftpSession,
+}
+
+impl Deref for Server {
+    type Target = SftpSession;
+
+    fn deref(&self) -> &SftpSession {
+        &self.files
+    }
+}
+
+/// How much of the server's folders is taken in for one thing the user does.
+struct Room {
+    entries: usize,
+    bytes: usize,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self { entries: MOST_STEPS, bytes: 256 * 1024 * 1024 }
+    }
+
+    fn take(&mut self, name: &Name) -> Result<(), Error> {
+        let bytes: usize = name.files.iter().map(|f| 300 + f.filename.as_bytes().len() + f.longname.len()).sum();
+        // An empty answer counts too, or a server could go on with those.
+        let left = (self.entries.checked_sub(name.files.len().max(1)), self.bytes.checked_sub(bytes));
+        let (Some(entries), Some(bytes)) = left else { return Err(Error::Limited(TOO_MANY.into())) };
+        *self = Self { entries, bytes };
+        Ok(())
+    }
+}
+
+impl Server {
+    /// What copying a file or folder to a place on this PC would make, and how much is left out.
+    async fn steps(&self, from: RemotePath, to: PathBuf) -> Result<(Vec<Step<RemotePath, PathBuf>>, usize), Halt> {
+        let m = self.metadata(from.clone()).await?;
+        match kind(&m) {
+            Kind::Folder => {}
+            Kind::File => return Ok((vec![Step::File { from, to, size: m.len(), modified: m.mtime }], 0)),
+            Kind::Other => return Err(Halt::Failed("This is not a file.".into())),
+        }
+        let mut steps = vec![Step::Folder(to.clone())];
+        let mut left_out = 0;
+        let (mut folders, mut room) = (vec![(from, to)], Room::new());
+        while let Some((from, to)) = folders.pop() {
+            // Names that only differ in case are the same here.
+            let mut taken = HashSet::new();
+            for (path, m) in read(self, &from, &mut room).await? {
+                let mut target = m.clone();
+                if m.is_symlink() {
+                    target = match self.metadata(path.clone()).await {
+                        Ok(m) => m,
+                        Err(Error::Status(_)) => {
+                            left_out += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                }
+                let what = kind(&target);
+                // A link to a folder can lead back to where it is.
+                if what == Kind::Other || (what == Kind::Folder && m.is_symlink()) {
+                    left_out += 1;
+                    continue;
+                }
+                let to = to.join(free_name(&local_name_of(&path), &mut taken));
+                if what == Kind::Folder {
+                    steps.push(Step::Folder(to.clone()));
+                    folders.push((path, to));
+                } else {
+                    steps.push(Step::File { from: path, to, size: target.len(), modified: target.mtime });
+                }
+            }
+        }
+        Ok((steps, left_out))
+    }
+}
+
+/// The server answers requests for files on this channel.
+async fn channel(handle: &Handle<Client>) -> Result<ChannelStream<client::Msg>, String> {
     let mut channel = handle.channel_open_session().await.map_err(|_| "The server refused another session on this connection.")?;
     channel.request_subsystem(true, "sftp").await.map_err(|_| REFUSED)?;
     loop {
@@ -250,10 +382,128 @@ async fn open(handle: &Handle<Client>) -> Result<SftpSession, String> {
             _ => return Err(REFUSED.into()),
         }
     }
+    Ok(channel.into_stream())
+}
+
+async fn open(handle: &Handle<Client>) -> Result<Server, String> {
     // The answers to a slow connection's queue of requests can take long. A dead connection is
     // noticed elsewhere, and every job can be stopped.
-    let config = Config { request_timeout_secs: 300, max_concurrent_reads: 8, ..Default::default() };
-    SftpSession::new_with_config(channel.into_stream(), config).await.map_err(|_| REFUSED.into())
+    let config = || Config { request_timeout_secs: 300, max_concurrent_reads: 8, ..Default::default() };
+    let files = SftpSession::new_with_config(channel(handle).await?, config()).await.map_err(|_| REFUSED)?;
+    let folders = RawSftpSession::new_with_config(channel(handle).await?, config());
+    folders.init().await.map_err(|_| REFUSED)?;
+    Ok(Server { files, folders })
+}
+
+/// Reads the server's files for another program, such as Explorer. Its functions wait for the
+/// server, so they are not for the window's own thread.
+#[derive(Clone)]
+pub struct Source {
+    sftp: Arc<Server>,
+    runtime: tokio::runtime::Handle,
+    alive: watch::Receiver<()>,
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Source")
+    }
+}
+
+/// Something a copy consists of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    /// Where it goes, seen from the folder everything is copied to. Safe on this PC.
+    pub to: PathBuf,
+    /// Nothing for a folder.
+    pub from: Option<RemotePath>,
+    pub size: u64,
+    pub modified: Option<u32>,
+}
+
+impl Source {
+    /// Everything in these files and folders, each folder before what is in it. Also how many
+    /// links and devices are left out.
+    pub fn everything(&self, from: &[RemotePath]) -> Result<(Vec<Item>, usize), String> {
+        let work = async {
+            let (mut items, mut left_out, mut taken) = (Vec::new(), 0, HashSet::new());
+            for path in from {
+                let to = free_name(&local_name_of(path), &mut taken);
+                let (steps, left) = about(name_of(path), self.sftp.steps(path.clone(), to.into()).await)?;
+                left_out += left;
+                items.extend(steps.into_iter().map(|step| match step {
+                    Step::Folder(to) => Item { to, from: None, size: 0, modified: None },
+                    Step::File { from, to, size, modified } => Item { to, from: Some(from), size, modified },
+                }));
+                if items.len() > MOST_STEPS {
+                    return Err(Halt::Failed(TOO_MANY.into()));
+                }
+            }
+            Ok((items, left_out))
+        };
+        let mut alive = self.alive.clone();
+        self.runtime.block_on(async {
+            tokio::select! {
+                result = work => result.map_err(Halt::text),
+                _ = alive.changed() => Err(super::LOST.into()),
+            }
+        })
+    }
+
+    /// Reads a file from this place on. It stops when the result is dropped.
+    pub fn read(&self, from: RemotePath, at: u64) -> Reader {
+        let (send, chunks) = mpsc::channel(4);
+        let (sftp, mut alive) = (self.sftp.clone(), self.alive.clone());
+        self.runtime.spawn(async move {
+            let work = async {
+                let mut file = sftp.open(from).await?;
+                if at > 0 {
+                    file.seek(io::SeekFrom::Start(at)).await?;
+                }
+                loop {
+                    let mut chunk = vec![0; 256 * 1024];
+                    let n = file.read(&mut chunk).await?;
+                    chunk.truncate(n);
+                    if send.send(Ok(chunk)).await.is_err() || n == 0 {
+                        return Ok::<_, Halt>(());
+                    }
+                }
+            };
+            tokio::select! {
+                result = work => if let Err(e) = result {
+                    let _ = send.send(Err(e.text())).await;
+                },
+                _ = alive.changed() => {}
+                () = send.closed() => {}
+            }
+        });
+        Reader { chunks, chunk: Vec::new(), used: 0, ended: false }
+    }
+}
+
+pub struct Reader {
+    /// An empty one is the end of the file. Without it something went wrong.
+    chunks: mpsc::Receiver<Result<Vec<u8>, String>>,
+    chunk: Vec<u8>,
+    used: usize,
+    ended: bool,
+}
+
+impl Reader {
+    /// Waits for data. Less than asked for means the end of the file.
+    pub fn read(&mut self, to: &mut [u8]) -> Result<usize, String> {
+        let mut done = 0;
+        while done < to.len() && !self.ended {
+            if self.used == self.chunk.len() {
+                self.chunk = self.chunks.blocking_recv().unwrap_or_else(|| Err(super::LOST.into()))?;
+                (self.used, self.ended) = (0, self.chunk.is_empty());
+            }
+            let n = (self.chunk.len() - self.used).min(to.len() - done);
+            to[done..done + n].copy_from_slice(&self.chunk[self.used..self.used + n]);
+            (self.used, done) = (self.used + n, done + n);
+        }
+        Ok(done)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -262,10 +512,15 @@ enum What {
     Download { from: RemotePath, to: PathBuf },
 }
 
+/// Files by their whole path, here or on the server.
+type Places = HashSet<Vec<u8>>;
+
 struct Work {
     job: Job,
     what: What,
     replace: Option<bool>,
+    /// What the user was asked about. An answer counts for nothing else.
+    asked: Places,
 }
 
 /// What a running job and the desk share.
@@ -298,6 +553,9 @@ struct Running {
     stop: watch::Sender<bool>,
 }
 
+/// How long removing an unfinished file may take.
+pub(super) const TIDY_UP: Duration = Duration::from_secs(10);
+
 /// Answers one window until it closes or the connection ends.
 pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<()>, mut desk: Desk) {
     let opened = tokio::time::timeout(Duration::from_secs(20), open(&handle)).await;
@@ -308,11 +566,15 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
             return;
         }
     };
+    let source = Source { sftp: sftp.clone(), runtime: tokio::runtime::Handle::current(), alive: alive.clone() };
+    let _ = desk.told.send(Told::Ready(source));
     let mut work: Vec<Work> = Vec::new();
     let mut next_id = 0;
     let mut running: Option<Running> = None;
-    // Both end with this function.
+    // All of them end with this function.
     let mut jobs = JoinSet::new();
+    let mut edits = JoinSet::new();
+    let (quit, quitting) = watch::channel(false);
     let mut small = JoinSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     loop {
@@ -321,10 +583,15 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
             ask = desk.asks.recv() => {
                 let Some(ask) = ask else {
                     // Leaves no unfinished file on the server.
+                    let _ = quit.send(true);
                     if let Some(r) = &running {
                         let _ = r.stop.send(true);
-                        let _ = tokio::time::timeout(Duration::from_secs(10), jobs.join_next()).await;
                     }
+                    let ended = async {
+                        while jobs.join_next().await.is_some() {}
+                        while edits.join_next().await.is_some() {}
+                    };
+                    let _ = tokio::time::timeout(TIDY_UP, ended).await;
                     return;
                 };
                 match ask {
@@ -332,11 +599,11 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
                         let Some(name) = from.file_name().map(OsStr::to_string_lossy) else { continue };
                         let to = to.join(name.as_bytes());
                         next_id += 1;
-                        work.push(Work::new(next_id, name.into(), What::Upload { from, to }));
+                        work.push(Work::new(next_id, shown(name.as_bytes()), What::Upload { from, to }));
                     },
                     Ask::Download { from, to } => for from in from {
                         next_id += 1;
-                        let to = to.join(local_name(last(from.as_bytes())));
+                        let to = to.join(local_name_of(&from));
                         work.push(Work::new(next_id, name_of(&from), What::Download { from, to }));
                     },
                     Ask::Decide { id, replace } => for w in work.iter_mut().filter(|w| w.job.id == id) {
@@ -352,6 +619,14 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
                         }
                     }
                     Ask::Clear => work.retain(|w| !w.job.state.ended()),
+                    ask @ (Ask::Fetch { .. } | Ask::Save { .. }) => {
+                        news = false;
+                        next_id += 1;
+                        let progress = Progress { done: Arc::default(), total: Arc::default(), stop: quitting.clone() };
+                        let copy = Copy { sftp: sftp.clone(), id: next_id, replace: None, asked: Places::new(), progress };
+                        let told = desk.told.clone();
+                        edits.spawn(async move { let _ = told.send(copy.edit(ask).await); });
+                    }
                     ask => {
                         news = false;
                         let (sftp, told) = (sftp.clone(), desk.told.clone());
@@ -364,8 +639,11 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
                 if let (Some(r), Some(w)) = (&running, running.as_ref().and_then(|r| work.iter_mut().find(|w| w.job.id == r.id))) {
                     w.follow(&r.progress);
                     w.job.state = match ended {
+                        Ok(Err(Halt::Exists(names, places))) => {
+                            w.asked = places;
+                            State::Exists(names)
+                        }
                         Ok(Ok(left_out)) => State::Done { left_out },
-                        Ok(Err(Halt::Exists(names))) => State::Exists(names),
                         Ok(Err(Halt::Stopped)) => State::Stopped,
                         Ok(Err(Halt::Failed(why))) => State::Failed(why),
                         Err(_) => State::Failed("An error inside the app.".into()),
@@ -376,6 +654,7 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
                 }
                 running = None;
             }
+            Some(_) = edits.join_next(), if !edits.is_empty() => news = false,
             Some(_) = small.join_next(), if !small.is_empty() => news = false,
             _ = tick.tick(), if running.is_some() => {
                 news = running.as_ref().is_some_and(|r| {
@@ -390,7 +669,7 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
             let (stop, stopped) = watch::channel(false);
             let progress = Progress { done: Arc::default(), total: Arc::default(), stop: stopped };
             running = Some(Running { id: w.job.id, progress: progress.clone(), stop });
-            let copy = Copy { sftp: sftp.clone(), id: w.job.id, replace: w.replace, progress };
+            let copy = Copy { sftp: sftp.clone(), id: w.job.id, replace: w.replace, asked: w.asked.clone(), progress };
             let what = w.what.clone();
             jobs.spawn(async move { copy.run(what).await });
         }
@@ -403,7 +682,7 @@ pub(super) async fn run(handle: Arc<Handle<Client>>, mut alive: watch::Receiver<
 impl Work {
     fn new(id: u64, name: String, what: What) -> Self {
         let upload = matches!(what, What::Upload { .. });
-        Self { job: Job { id, name, upload, done: 0, total: 0, state: State::Waiting }, what, replace: None }
+        Self { job: Job { id, name, upload, done: 0, total: 0, state: State::Waiting }, what, replace: None, asked: Places::new() }
     }
 
     /// Whether there was anything new.
@@ -415,7 +694,7 @@ impl Work {
     }
 }
 
-async fn answer(sftp: &Arc<SftpSession>, ask: Ask) -> Told {
+async fn answer(sftp: &Arc<Server>, ask: Ask) -> Told {
     let changed = |result: Result<(), Error>, name: String| Told::Changed(result.map_err(|e| format!("{name}: {}", say(&e))));
     match ask {
         Ask::List { path, ticket } => {
@@ -449,11 +728,81 @@ async fn answer(sftp: &Arc<SftpSession>, ask: Ask) -> Told {
 }
 
 /// The names in a folder with what the server says about each. Links are not followed.
-async fn read(sftp: &SftpSession, path: &RemotePath) -> Result<Vec<(RemotePath, Metadata)>, Error> {
-    let entries = sftp.read_dir(path.clone()).await?;
-    // A name cannot have a slash. One that does would point to somewhere else.
-    let real = entries.filter(|e| !e.file_name().is_empty() && !e.file_name().as_bytes().contains(&b'/'));
-    Ok(real.map(|e| (e.path(), e.metadata())).collect())
+async fn read(sftp: &Server, path: &RemotePath, room: &mut Room) -> Result<Vec<(RemotePath, Metadata)>, Error> {
+    let handle = sftp.folders.opendir(path.clone()).await?.handle;
+    let mut all = Vec::new();
+    let result = loop {
+        match sftp.folders.readdir(handle.clone()).await {
+            Ok(name) => {
+                if let Err(e) = room.take(&name) {
+                    break Err(e);
+                }
+                // A name cannot have a slash. One that does would point to somewhere else.
+                let real = name.files.into_iter().filter(|f| {
+                    let name = f.filename.as_bytes();
+                    !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/')
+                });
+                all.extend(real.map(|mut f| {
+                    if let Some((user, group)) = owner(&f.longname) {
+                        (f.attrs.user, f.attrs.group) = (Some(user), Some(group));
+                    }
+                    (path.join(&f.filename), f.attrs)
+                }));
+            }
+            Err(Error::Status(s)) if s.status_code == StatusCode::Eof => break Ok(all),
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = sftp.folders.close(handle).await;
+    result
+}
+
+/// The user and group in a line like that of "ls -l", which is the only place with their names.
+fn owner(line: &str) -> Option<(String, String)> {
+    let parts: Vec<_> = line.split_whitespace().take(5).collect();
+    let [mode, links, user, group, size] = parts[..] else { return None };
+    let number = |s: &str| s.parse::<u64>().is_ok();
+    // A name with a space in it would shift the rest.
+    let good = mode.len() >= 10 && (number(links) || links == "?") && number(size);
+    good.then(|| (shown(user.as_bytes()), shown(group.as_bytes())))
+}
+
+fn owner_text(m: &Metadata) -> String {
+    let name = |name: &Option<String>, id: Option<u32>| name.clone().or(id.map(|id| id.to_string()));
+    match (name(&m.user, m.uid), name(&m.group, m.gid)) {
+        (Some(user), Some(group)) => format!("{user}:{group}"),
+        (user, group) => user.or(group).unwrap_or_default(),
+    }
+}
+
+/// Such as "drwxr-xr-x".
+fn permission_text(m: &Metadata) -> String {
+    let Some(p) = m.permissions else { return String::new() };
+    let mut text = String::from(match p & 0o170000 {
+        0o040000 => 'd',
+        0o120000 => 'l',
+        0o020000 => 'c',
+        0o060000 => 'b',
+        0o010000 => 'p',
+        0o140000 => 's',
+        _ => '-',
+    });
+    for (shift, special, mark) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')] {
+        let bits = p >> shift;
+        text.push(if bits & 4 != 0 { 'r' } else { '-' });
+        text.push(if bits & 2 != 0 { 'w' } else { '-' });
+        text.push(match (p & special != 0, bits & 1 != 0) {
+            (true, true) => mark,
+            (true, false) => mark.to_ascii_uppercase(),
+            (false, true) => 'x',
+            (false, false) => '-',
+        });
+    }
+    text
+}
+
+fn stamp(m: &Metadata) -> Stamp {
+    Stamp { size: m.len(), modified: m.mtime }
 }
 
 fn kind(m: &Metadata) -> Kind {
@@ -467,41 +816,55 @@ fn kind(m: &Metadata) -> Kind {
     }
 }
 
-async fn list(sftp: &Arc<SftpSession>, path: RemotePath) -> Result<Listing, Error> {
+async fn list(sftp: &Arc<Server>, path: RemotePath) -> Result<Listing, Error> {
     let path = sftp.canonicalize(if path.is_empty() { RemotePath::from(".") } else { path }).await?;
     let mut entries = Vec::new();
     let mut links = JoinSet::new();
-    for (path, m) in read(sftp, &path).await? {
-        if m.is_symlink() {
+    for (path, m) in read(sftp, &path, &mut Room::new()).await? {
+        // Asking about each takes time. Nobody looks at more than this.
+        if m.is_symlink() && links.len() < 10_000 {
             let (sftp, target) = (sftp.clone(), path.clone());
             links.spawn(async move { (target.clone(), sftp.metadata(target).await) });
         }
         let link = m.is_symlink();
         let kind = if link { Kind::Other } else { kind(&m) };
-        entries.push(Entry { name: name_of(&path), path, kind, link, size: m.len(), modified: m.mtime });
+        entries.push(Entry {
+            name: name_of(&path),
+            path,
+            kind,
+            link,
+            broken: false,
+            size: m.len(),
+            modified: m.mtime,
+            permissions: permission_text(&m),
+            owner: owner_text(&m),
+        });
     }
     let mut targets = HashMap::new();
     while let Some(target) = links.join_next().await {
-        if let Ok((path, Ok(m))) = target {
-            targets.insert(path, m);
+        if let Ok((path, result)) = target {
+            targets.insert(path, result);
         }
     }
     for e in entries.iter_mut().filter(|e| e.link) {
-        if let Some(m) = targets.get(&e.path) {
-            (e.kind, e.size, e.modified) = (kind(m), m.len(), m.mtime);
+        match targets.get(&e.path) {
+            Some(Ok(m)) => (e.kind, e.size, e.modified) = (kind(m), m.len(), m.mtime),
+            // It may lead to something this user cannot see.
+            Some(Err(Error::Status(s))) => e.broken = s.status_code != StatusCode::PermissionDenied,
+            _ => {}
         }
     }
     Ok(Listing { path, entries })
 }
 
 /// Deletes a file, a link, or a folder with everything in it. Never what a link leads to.
-async fn delete(sftp: &SftpSession, path: RemotePath) -> Result<(), Error> {
+async fn delete(sftp: &Server, path: RemotePath) -> Result<(), Error> {
     if !sftp.symlink_metadata(path.clone()).await?.is_dir() {
         return sftp.remove_file(path).await;
     }
-    let (mut folders, mut at) = (vec![path], 0);
+    let (mut folders, mut at, mut room) = (vec![path], 0, Room::new());
     while at < folders.len() {
-        for (path, m) in read(sftp, &folders[at]).await? {
+        for (path, m) in read(sftp, &folders[at], &mut room).await? {
             if m.is_dir() {
                 folders.push(path);
             } else {
@@ -520,15 +883,13 @@ async fn delete(sftp: &SftpSession, path: RemotePath) -> Result<(), Error> {
 /// Something to make, in order.
 enum Step<From, To> {
     Folder(To),
-    File { from: From, to: To, size: u64 },
+    File { from: From, to: To, size: u64, modified: Option<u32> },
 }
 
 /// More than this is a mistake, or a server that never stops listing.
-const MOST_STEPS: usize = 1_000_000;
+const MOST_STEPS: usize = if cfg!(test) { 2_000 } else { 1_000_000 };
 
-fn too_many() -> Halt {
-    Halt::Failed("There are too many files.".into())
-}
+const TOO_MANY: &str = "There are too many files.";
 
 /// Removes an unfinished file, also when the program gives up in the middle.
 struct Part(Option<PathBuf>);
@@ -543,19 +904,70 @@ impl Drop for Part {
 
 /// One job at work.
 struct Copy {
-    sftp: Arc<SftpSession>,
+    sftp: Arc<Server>,
     id: u64,
     replace: Option<bool>,
+    asked: Places,
     progress: Progress,
 }
 
 impl Copy {
+    /// Whether the user agreed to replace this file.
+    fn may_replace(&self, place: &[u8]) -> bool {
+        self.replace == Some(true) && self.asked.contains(place)
+    }
+
+    /// Asks about files that are in the way, also ones that came after the last answer.
+    fn check(&self, clashes: Vec<(String, Vec<u8>)>) -> Result<(), Halt> {
+        let new: Vec<_> = clashes.into_iter().filter(|(_, place)| !self.may_replace(place)).collect();
+        if new.is_empty() || self.replace == Some(false) {
+            return Ok(());
+        }
+        let (names, places): (Vec<_>, Vec<_>) = new.into_iter().unzip();
+        Err(Halt::Exists(names, self.asked.iter().cloned().chain(places).collect()))
+    }
+
     /// Returns how many things were left out.
     async fn run(&self, what: What) -> Result<usize, Halt> {
         match what {
             What::Upload { from, to } => self.upload(from, to).await,
             What::Download { from, to } => self.download(from, to).await,
         }
+    }
+
+    // --- For an editor
+
+    async fn edit(&self, ask: Ask) -> Told {
+        match ask {
+            Ask::Fetch { path, to, ticket } => Told::Fetched { ticket, result: self.fetch(&path, &to).await.map_err(Halt::text) },
+            Ask::Save { from, to, expected, ticket } => {
+                Told::Saved { ticket, result: self.save(&from, &to, expected).await.map_err(Halt::text) }
+            }
+            _ => Told::Changed(Ok(())),
+        }
+    }
+
+    async fn fetch(&self, path: &RemotePath, to: &Path) -> Result<Stamp, Halt> {
+        let m = self.sftp.metadata(path.clone()).await?;
+        if kind(&m) != Kind::File {
+            return Err(Halt::Failed("This is not a file.".into()));
+        }
+        self.progress.or_stop(self.download_file(path, to)).await?;
+        Ok(stamp(&m))
+    }
+
+    async fn save(&self, from: &Path, to: &RemotePath, expected: Option<Stamp>) -> Result<Saved, Halt> {
+        let old = match self.sftp.metadata(to.clone()).await {
+            Ok(m) => Some(m),
+            Err(Error::Status(s)) if s.status_code == StatusCode::NoSuchFile => None,
+            Err(e) => return Err(e.into()),
+        };
+        let now = old.as_ref().map(stamp);
+        if now != expected {
+            return Ok(Saved::Changed(now));
+        }
+        self.upload_file(from, to, old.as_ref()).await?;
+        Ok(Saved::Done(stamp(&self.sftp.metadata(to.clone()).await?)))
     }
 
     // --- To the server
@@ -568,13 +980,10 @@ impl Copy {
         self.progress.total.store(total(&steps), Ordering::Relaxed);
         let there = self.progress.or_stop(self.there(&steps)).await?;
         let clash = |step: &Step<PathBuf, RemotePath>| match step {
-            Step::File { to, .. } => there.get(to).map(|_| name_of(to)),
+            Step::File { to, .. } => there.get(to).map(|_| (name_of(to), to.as_bytes().to_vec())),
             Step::Folder(_) => None,
         };
-        let clashes: Vec<_> = steps.iter().filter_map(clash).collect();
-        if self.replace.is_none() && !clashes.is_empty() {
-            return Err(Halt::Exists(clashes));
-        }
+        self.check(steps.iter().filter_map(clash).collect())?;
         for step in &steps {
             match step {
                 Step::Folder(path) if there.contains_key(path) => {}
@@ -591,7 +1000,7 @@ impl Copy {
 
     /// Which of the things to make are on the server already.
     async fn there(&self, steps: &[Step<PathBuf, RemotePath>]) -> Result<HashMap<RemotePath, Metadata>, Halt> {
-        let mut there = HashMap::new();
+        let (mut there, mut room) = (HashMap::new(), Room::new());
         // What is in the folders that exist.
         let mut inside: HashMap<RemotePath, Metadata> = HashMap::new();
         for (i, step) in steps.iter().enumerate() {
@@ -619,7 +1028,7 @@ impl Copy {
                 return Err(Halt::Failed(format!("{} is {what} on the server.", name_of(path))));
             }
             if folder {
-                inside.extend(read(&self.sftp, path).await?);
+                inside.extend(read(&self.sftp, path, &mut room).await?);
             }
             there.insert(path.clone(), found);
         }
@@ -704,24 +1113,22 @@ impl Copy {
     // --- To this PC
 
     async fn download(&self, from: RemotePath, to: PathBuf) -> Result<usize, Halt> {
-        let (steps, left_out) = self.progress.or_stop(self.remote_steps(from, to)).await?;
+        let (steps, left_out) = self.progress.or_stop(self.sftp.steps(from, to)).await?;
         self.progress.total.store(total(&steps), Ordering::Relaxed);
         let mut clashes = Vec::new();
         for step in &steps {
             match step {
                 Step::Folder(path) if path.exists() && !path.is_dir() => {
-                    return Err(Halt::Failed(format!("{} is a file on this PC.", path.display())));
+                    return Err(Halt::Failed(format!("{} is a file on this PC.", file_name(path))));
                 }
                 Step::File { to, .. } if to.is_dir() => {
-                    return Err(Halt::Failed(format!("{} is a folder on this PC.", to.display())));
+                    return Err(Halt::Failed(format!("{} is a folder on this PC.", file_name(to))));
                 }
-                Step::File { to, .. } if to.exists() => clashes.push(file_name(to)),
+                Step::File { to, .. } if to.exists() => clashes.push((file_name(to), place(to))),
                 _ => {}
             }
         }
-        if self.replace.is_none() && !clashes.is_empty() {
-            return Err(Halt::Exists(clashes));
-        }
+        self.check(clashes)?;
         for step in &steps {
             match step {
                 Step::Folder(path) => about(file_name(path), tokio::fs::create_dir_all(path).await.map_err(Halt::from))?,
@@ -730,52 +1137,6 @@ impl Copy {
             }
         }
         Ok(left_out)
-    }
-
-    async fn remote_steps(&self, from: RemotePath, to: PathBuf) -> Result<(Vec<Step<RemotePath, PathBuf>>, usize), Halt> {
-        let m = self.sftp.metadata(from.clone()).await?;
-        match kind(&m) {
-            Kind::Folder => {}
-            Kind::File => return Ok((vec![Step::File { from, to, size: m.len() }], 0)),
-            Kind::Other => return Err(Halt::Failed("This is not a file.".into())),
-        }
-        let mut steps = vec![Step::Folder(to.clone())];
-        let mut left_out = 0;
-        let mut folders = vec![(from, to)];
-        while let Some((from, to)) = folders.pop() {
-            // Names that only differ in case are the same here.
-            let mut taken = HashSet::new();
-            for (path, m) in read(&self.sftp, &from).await? {
-                let mut target = m.clone();
-                if m.is_symlink() {
-                    target = match self.sftp.metadata(path.clone()).await {
-                        Ok(m) => m,
-                        Err(Error::Status(_)) => {
-                            left_out += 1;
-                            continue;
-                        }
-                        Err(e) => return Err(e.into()),
-                    };
-                }
-                let what = kind(&target);
-                // A link to a folder can lead back to where it is.
-                if what == Kind::Other || (what == Kind::Folder && m.is_symlink()) {
-                    left_out += 1;
-                    continue;
-                }
-                let to = to.join(free_name(&local_name(last(path.as_bytes())), &mut taken));
-                if what == Kind::Folder {
-                    steps.push(Step::Folder(to.clone()));
-                    folders.push((path, to));
-                } else {
-                    steps.push(Step::File { from: path, to, size: target.len() });
-                }
-                if steps.len() > MOST_STEPS {
-                    return Err(too_many());
-                }
-            }
-        }
-        Ok((steps, left_out))
     }
 
     async fn download_file(&self, from: &RemotePath, to: &Path) -> Result<(), Halt> {
@@ -803,7 +1164,7 @@ impl Copy {
             let _ = file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(modified.into()));
         }
         drop(file);
-        if self.replace != Some(true) && to.exists() {
+        if to.exists() && !self.may_replace(&place(to)) {
             return Err(Halt::Failed("It was made by something else meanwhile.".into()));
         }
         tokio::fs::rename(&path, to).await?;
@@ -812,8 +1173,12 @@ impl Copy {
     }
 }
 
+fn place(path: &Path) -> Vec<u8> {
+    path.as_os_str().as_encoded_bytes().to_vec()
+}
+
 fn file_name(path: &Path) -> String {
-    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    shown(path.file_name().unwrap_or_default().to_string_lossy().as_bytes())
 }
 
 fn total<F, T>(steps: &[Step<F, T>]) -> u64 {
@@ -838,13 +1203,13 @@ fn free_name(name: &str, taken: &mut HashSet<String>) -> String {
 fn local_steps(from: PathBuf, to: RemotePath) -> Result<(Vec<Step<PathBuf, RemotePath>>, usize), Halt> {
     let m = std::fs::metadata(&from)?;
     if !m.is_dir() {
-        return Ok((vec![Step::File { from, to, size: m.len() }], 0));
+        return Ok((vec![Step::File { from, to, size: m.len(), modified: None }], 0));
     }
     let mut steps = vec![Step::Folder(to.clone())];
     let mut left_out = 0;
     let mut folders = vec![(from, to)];
     while let Some((from, to)) = folders.pop() {
-        for entry in about(from.display(), std::fs::read_dir(&from).map_err(Halt::from))? {
+        for entry in about(file_name(&from), std::fs::read_dir(&from).map_err(Halt::from))? {
             let entry = entry?;
             let (path, link) = (entry.path(), entry.file_type()?.is_symlink());
             let to = to.join(entry.file_name().to_string_lossy().as_bytes());
@@ -853,12 +1218,12 @@ fn local_steps(from: PathBuf, to: RemotePath) -> Result<(Vec<Step<PathBuf, Remot
                     steps.push(Step::Folder(to.clone()));
                     folders.push((path, to));
                 }
-                Ok(m) if m.is_file() => steps.push(Step::File { from: path, to, size: m.len() }),
-                Err(e) if !link => return about(path.display(), Err(e.into())),
+                Ok(m) if m.is_file() => steps.push(Step::File { from: path, to, size: m.len(), modified: None }),
+                Err(e) if !link => return about(file_name(&path), Err(e.into())),
                 _ => left_out += 1,
             }
             if steps.len() > MOST_STEPS {
-                return Err(too_many());
+                return Err(Halt::Failed(TOO_MANY.into()));
             }
         }
     }

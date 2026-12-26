@@ -1180,6 +1180,9 @@ impl accesskit::ActionHandler for A11yActionHandler {
     }
 }
 
+// SshTabs change: whether what is dragged over the window can be dropped there.
+thread_local!(static TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 #[implement(IDropTarget)]
 struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
 
@@ -1241,8 +1244,10 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                     paths: ExternalPaths(paths),
                 });
                 self.handle_drag_drop(input);
+                TAKEN.set(true); // SshTabs change
             } else {
                 *pdweffect = DROPEFFECT_NONE;
+                TAKEN.set(false); // SshTabs change
             }
             self.0
                 .drop_target_helper
@@ -1259,6 +1264,12 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
+        // SshTabs change
+        if !TAKEN.get() {
+            unsafe { *pdweffect = DROPEFFECT_NONE };
+            return Ok(());
+        }
+        // End of SshTabs change.
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
             self.0

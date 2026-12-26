@@ -9,7 +9,7 @@ A simple tabbed SSH client for Windows, made to replace putty-nd. The terminal i
 - Encryption methods can be rejected by name
 - Defaults for new servers, and quick connect without saving
 - Address, ping and packet loss in the status line
-- Files on the server (SFTP): browse, upload, download, rename and delete
+- Files on the server (SFTP): browse, upload, download, drag and drop, bookmarks, and editing in your own editor
 - A list of accepted server keys, with clean-up of unused ones
 - Keeps private keys: makes them, takes over OpenSSH and PuTTY .ppk files, and exports them for OpenSSH
 - An optional master password for saved passwords and keys

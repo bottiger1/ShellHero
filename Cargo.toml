@@ -31,6 +31,7 @@ russh = { version = "=0.67.1", default-features = false, features = ["ring", "fl
 russh-sftp = { version = "=4.0.0", features = ["raw-string"] }
 gpui_renderer_d3d11 = "=0.3.0"
 windows = "0.62"
+windows-core = "0.62"
 windows-registry = "0.6"
 tempfile = "3"
 

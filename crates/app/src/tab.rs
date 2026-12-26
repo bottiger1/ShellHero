@@ -1,4 +1,5 @@
-//! One tab: draws the terminal and sends it keys, mouse and pasted text.
+//! One tab of a server: draws the terminal and sends it keys, mouse and pasted text, or shows the
+//! server's files.
 
 use std::{ops::Range, time::Instant};
 
@@ -17,7 +18,7 @@ use gpui_kit::{
 use sshtabs_core::{
     live::{self, FromTab, ToTab},
     pacer::{Pacer, WindowState, on_battery},
-    ssh::{Command, End, EndKind, Event, Link, Options, Question, Security, TunnelStatus},
+    ssh::{Command, End, EndKind, Event, Link, Options, Question, Security, TunnelStatus, sftp},
     store::{PqMode, Secret, Server},
     term::{self, Found, Frame, KeyPress, Mods, MouseAction},
 };
@@ -25,6 +26,7 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use zeroize::Zeroizing;
 
 use crate::{
+    files::FilesView,
     platform,
     shared::{self, Shared},
     terminal_view::{Painter, hsla},
@@ -48,8 +50,6 @@ pub enum TabEvent {
     Changed,
     /// Only the ping or packet loss did.
     Measured,
-    /// The tab was closed for good.
-    Gone,
 }
 
 enum Asking {
@@ -73,6 +73,8 @@ struct FindBar {
 
 pub struct TabView {
     pub server: Server,
+    /// Shown instead of a terminal. The connection is only for these.
+    pub files: Option<Entity<FilesView>>,
     /// Set when the user renamed the tab.
     pub name: Option<String>,
     pub status: Status,
@@ -125,11 +127,11 @@ fn button(b: MouseButton) -> Option<term::Button> {
 }
 
 impl TabView {
-    pub fn new(server: Server, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(server: Server, files: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let shared = Shared::get(cx);
         let started = live::start(
             shared.runtime.clone(),
-            shared.store.settings.scrollback,
+            if files { 0 } else { shared.store.settings.scrollback },
             shared.store.theme(),
         );
         let limits = Shared::settings(cx).frame_limits;
@@ -159,8 +161,10 @@ impl TabView {
         };
         let focus = cx.focus_handle();
         let subscriptions = Self::follow(&focus, window, cx);
+        let files = files.then(|| cx.new(|cx| FilesView::new(server.id.clone(), focus.clone(), window, cx)));
         let mut this = Self {
             server,
+            files,
             name: None,
             status,
             tunnels: Vec::new(),
@@ -220,6 +224,9 @@ impl TabView {
         self.held = None;
         self.dragging_bar = false;
         self.composing = None;
+        if let Some(files) = &self.files {
+            files.update(cx, |files, cx| files.move_to(window, cx));
+        }
         // Text fields belong to the window they were made in.
         if self.find.take().is_some() {
             self.send(ToTab::FindEnd);
@@ -311,7 +318,17 @@ impl TabView {
         (self.to, _) = tokio::sync::mpsc::unbounded_channel();
         self._receive = Task::ready(());
         self.closed(End { kind: EndKind::Normal, message: "Closed.".into() }, cx);
-        cx.emit(TabEvent::Gone);
+        if let Some(files) = &self.files {
+            files.update(cx, |files, _| files.end());
+        }
+    }
+
+    /// What closing it would end, if anything.
+    pub fn warning(&self, cx: &App) -> Option<String> {
+        match &self.files {
+            Some(files) => files.read(cx).warning(),
+            None => self.is_open().then(|| "This tab is connected. Closing it ends the session and its tunnels.".into()),
+        }
     }
 
     pub fn session(&self, command: Command) {
@@ -329,14 +346,22 @@ impl TabView {
         if let Some(saved) = store.server(&self.server.id) {
             self.server = saved.clone();
         }
-        let options = Options::new(&self.server, &store.settings, &store.keys, &store.known_hosts);
+        let mut options = Options::new(&self.server, &store.settings, &store.keys, &store.known_hosts);
+        options.files = self.files.is_some();
         self.send(ToTab::Connect(Box::new(options)));
         self.status = Status::Connecting;
+        self.lose_files(cx);
         self.asking = None;
         self.save_offer = None;
         self.tunnels.clear();
         self.link = Link::default();
         self.changed(cx);
+    }
+
+    fn lose_files(&self, cx: &mut Context<Self>) {
+        if let Some(files) = &self.files {
+            files.update(cx, |files, cx| files.lost(cx));
+        }
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -346,6 +371,7 @@ impl TabView {
 
     fn closed(&mut self, end: End, cx: &mut Context<Self>) {
         self.status = Status::Closed(end);
+        self.lose_files(cx);
         self.asking = None;
         self.save_offer = None;
         self.tunnels.clear();
@@ -375,6 +401,11 @@ impl TabView {
                 Event::Connected(c) => {
                     Self::save_host_keys(cx);
                     self.status = Status::Connected { security: c.security };
+                    if let Some(files) = &self.files {
+                        let (ends, desk) = sftp::files();
+                        self.session(Command::Files(desk));
+                        files.update(cx, |files, cx| files.start(ends, cx));
+                    }
                     // A saved password that is not filled in would never be used.
                     let saved = Shared::get(cx).store.server(&self.server.id).is_some_and(|s| s.fill_password);
                     self.save_offer = c.typed_password.filter(|_| saved).map(|p| (c.user, p));
@@ -463,7 +494,7 @@ impl TabView {
 
     /// Asks the terminal for its next frame, now or when the frame limits allow it.
     fn ask_for_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.asked || self.waiting.is_some() {
+        if self.asked || self.waiting.is_some() || self.files.is_some() {
             return;
         }
         let state = WindowState {
@@ -925,14 +956,10 @@ fn scrollbar(frame: &Frame, outer: Bounds<Pixels>) -> Option<(Bounds<Pixels>, Bo
     ))
 }
 
-impl Render for TabView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl TabView {
+    fn render_terminal(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let (measure, draw, menu) = (cx.entity(), cx.entity(), cx.entity());
         let open = self.is_connected();
-        let background = self
-            .frame
-            .as_ref()
-            .map_or_else(|| Shared::get(cx).store.theme().background, |f| f.bg);
         // Only for the mouse pointer and the highlight. The clicks are handled by the terminal.
         let bar = self.frame.as_ref().filter(|f| f.position.total > f.position.shown).map(|f| {
             let ink = hsla(f.fg);
@@ -946,7 +973,7 @@ impl Render for TabView {
                 .cursor_pointer()
                 .hover(move |s| s.bg(ink.opacity(0.12)))
         });
-        let terminal = div()
+        div()
             .id("terminal")
             .key_context("Terminal")
             .track_focus(&self.focus)
@@ -995,15 +1022,39 @@ impl Render for TabView {
                     .item(PopupMenuItem::new("Paste").action(Box::new(Paste)).disabled(!open))
                     .separator()
                     .item(PopupMenuItem::new("Find").action(Box::new(Find)))
-            });
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for TabView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let background = match (&self.files, &self.frame) {
+            (Some(_), _) => cx.theme().background,
+            (None, Some(frame)) => hsla(frame.bg),
+            (None, None) => hsla(Shared::get(cx).store.theme().background),
+        };
+        let content = match &self.files {
+            Some(files) => div()
+                .size_full()
+                .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    let closed = matches!(this.status, Status::Closed(_));
+                    if closed && e.keystroke.key == "enter" && !e.is_held && this.focus.is_focused(window) {
+                        this.connect(cx);
+                    }
+                }))
+                .child(files.clone())
+                .into_any_element(),
+            None => self.render_terminal(cx),
+        };
         let find = self.find.as_ref().map(|bar| self.render_find(bar, cx));
         let question = self.asking.as_ref().map(|q| self.render_question(q, cx));
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(hsla(background))
-            .child(div().relative().flex_1().min_h_0().child(terminal).children(find).children(question))
+            .bg(background)
+            .child(div().relative().flex_1().min_h_0().child(content).children(find).children(question))
             .children(self.render_bar(cx))
     }
 }

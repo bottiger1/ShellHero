@@ -109,6 +109,8 @@ pub struct Server {
     /// Off: the key is kept but not used.
     pub use_key: bool,
     pub tunnels: Vec<Tunnel>,
+    /// Folders on the server to come back to.
+    pub bookmarks: Vec<String>,
     pub proxy: Option<Proxy>,
     /// `None` uses the global setting.
     pub post_quantum: Option<PqMode>,
@@ -132,6 +134,7 @@ impl Default for Server {
             fill_password: true,
             use_key: true,
             tunnels: Vec::new(),
+            bookmarks: Vec::new(),
             proxy: None,
             post_quantum: None,
             extra: Map::new(),
@@ -176,6 +179,8 @@ pub struct Settings {
     pub drawing: Drawing,
     pub frame_limits: Limits,
     pub import_offered: bool,
+    /// The program that opens files of a server.
+    pub editor: Option<PathBuf>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -198,6 +203,7 @@ impl Default for Settings {
             drawing: Drawing::Automatic,
             frame_limits: Limits::default(),
             import_offered: false,
+            editor: None,
             extra: Map::new(),
         }
     }

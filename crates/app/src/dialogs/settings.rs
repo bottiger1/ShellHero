@@ -30,12 +30,13 @@ const FONTS: [&str; 16] = [
     "Source Code Pro", "Ubuntu Mono",
 ];
 
-const PAGES: [&str; 5] = ["Login", "Servers", "Connection", "Appearance", "Drawing"];
+const PAGES: [&str; 6] = ["Login", "Servers", "Connection", "Appearance", "Drawing", "Files"];
 const LOGIN: usize = 0;
 const SERVERS: usize = 1;
 const CONNECTION: usize = 2;
 const APPEARANCE: usize = 3;
 const DRAWING: usize = 4;
+const FILES: usize = 5;
 
 struct SettingsForm {
     page: usize,
@@ -51,6 +52,7 @@ struct SettingsForm {
     screen: Entity<InputState>,
     background: Entity<InputState>,
     battery: Entity<InputState>,
+    editor: Entity<InputState>,
     themes: Entity<ThemeEditor>,
     preview: Option<(Theme, Box<Frame>)>,
     painter: Option<(String, f32, Painter)>,
@@ -69,8 +71,10 @@ pub fn open(window: &mut Window, cx: &mut App) {
     let s = Shared::settings(cx).clone();
     let limit = |v: Option<u32>| v.map(|v| v.to_string()).unwrap_or_default();
     let key = s.default_key.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+    let editor = s.editor.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
     let form = SettingsForm {
         page: LOGIN,
+        editor: text(&editor, "Path to a program", window, cx),
         key_from: if s.default_stored_key.is_some() { 1 } else if s.default_key.is_some() { 2 } else { 0 },
         key: text(&key, "Path to an OpenSSH private key", window, cx),
         passphrase: SecretField::new(s.default_key_passphrase.clone(), window, cx),
@@ -135,6 +139,12 @@ impl SettingsForm {
         s.frame_limits.screen = limit(&self.screen, "The frame limit")?;
         s.frame_limits.background = limit(&self.background, "The background limit")?;
         s.frame_limits.battery = limit(&self.battery, "The battery limit")?;
+        // Copied from Explorer it has quotes.
+        let editor = value(&self.editor, cx).trim_matches('"').to_owned();
+        if !editor.is_empty() && !std::path::Path::new(&editor).is_file() {
+            return Err((FILES, "The editor was not found.".into()));
+        }
+        s.editor = (!editor.is_empty()).then(|| editor.into());
         Ok(s)
     }
 
@@ -394,6 +404,17 @@ impl Render for SettingsForm {
                     line().child(short(&self.scrollback)).child(div().text_sm().child("lines, for new tabs")),
                 ))
                 .children(memory.map(|text| row("", hint(text, cx)))),
+            FILES => column().child(row("Editor", {
+                let target = self.editor.clone();
+                line().child(div().flex_1().child(small(&self.editor))).child(
+                    Button::new("browse-editor").small().outline().label("Browse...").on_click(move |_, window, cx| {
+                        let target = target.clone();
+                        super::pick_file(window, cx, move |path, window, cx| {
+                            target.update(cx, |input, cx| input.set_value(path.display().to_string(), window, cx));
+                        });
+                    }),
+                )
+            })),
             _ => column()
                 .child(row(
                     "Draw with",

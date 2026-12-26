@@ -3,7 +3,7 @@ use std::fs;
 use super::*;
 use crate::ssh::{
     Command, Event, Question, connect, file_server,
-    tests::{self, PASSWORD, Setup, TestServer, options},
+    tests::{self, Setup, TestServer, options},
 };
 
 struct Window {
@@ -26,11 +26,12 @@ impl Window {
         let mut files = file_server::Setup { root: there.path().into(), posix_rename: true, ..Default::default() };
         setup(&mut files);
         let server = TestServer::start(Setup { files: Some(files), ..Default::default() }).await;
-        let options = options(&server);
+        let mut options = options(&server);
+        options.files = true;
         options.known_hosts.add("127.0.0.1", server.port, &server.key);
         let (commands, mut events) = connect(options, &tokio::runtime::Handle::current());
         while !matches!(events.recv().await.expect("connected"), Event::Connected(_)) {}
-        let (files, desk) = files_pair();
+        let (files, desk) = super::files();
         commands.send(Command::Files(desk)).unwrap();
         Self { files, _server: server, _commands: commands, events, there, here: tempfile::tempdir().unwrap() }
     }
@@ -93,10 +94,6 @@ impl Window {
     }
 }
 
-fn files_pair() -> (Files, Desk) {
-    super::files()
-}
-
 fn make(dir: &tempfile::TempDir, name: &str, data: &[u8]) {
     let path = dir.path().join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -136,6 +133,7 @@ fn names_from_the_server_are_made_safe() {
     for (name, safe) in cases {
         assert_eq!(local_name(name.as_bytes()), safe, "{name:?}");
     }
+    assert_eq!(local_name("invoice\u{202e}fdp.exe".as_bytes()), "invoice_fdp.exe");
     assert_eq!(shown("gpj.\u{202e}exe".as_bytes()), "gpj.\u{fffd}exe");
     let mut taken = HashSet::new();
     assert_eq!(["A.txt", "a.txt", "a.TXT", ".x", ".X"].map(|n| free_name(n, &mut taken)), ["A.txt", "a (2).txt", "a (3).TXT", ".x", ".X (2)"]);
@@ -291,131 +289,50 @@ async fn a_hostile_server_cannot_write_elsewhere() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_without_files_says_so() {
     let server = TestServer::start(Setup::default()).await;
-    let options = options(&server);
+    let mut options = options(&server);
+    options.files = true;
     options.known_hosts.add("127.0.0.1", server.port, &server.key);
     let (commands, _events) = connect(options, &tokio::runtime::Handle::current());
-    let (mut files, desk) = files_pair();
+    let (mut files, desk) = super::files();
     commands.send(Command::Files(desk)).unwrap();
     assert!(matches!(files.told.recv().await, Some(Told::Refused(why)) if why.contains("SFTP")));
     assert!(files.told.recv().await.is_none());
 }
 
-/// Copying must not hold up the shell, so it gets a connection of its own when nobody has to be asked.
+/// A connection for files can ask like any other, and closing it tidies up first.
 #[tokio::test(flavor = "multi_thread")]
-async fn files_log_in_again_unless_there_are_questions() {
-    let code = "123456";
-    for (method, answer, logins) in [
-        (russh::MethodKind::Password, PASSWORD, vec![PASSWORD, PASSWORD]),
-        (russh::MethodKind::KeyboardInteractive, code, vec![code]),
-    ] {
-        let there = tempfile::tempdir().unwrap();
-        make(&there, "a", b"a");
-        let files = file_server::Setup { root: there.path().into(), ..Default::default() };
-        let setup = Setup { files: Some(files), methods: vec![method], ask: tests::Ask::Code, ..Default::default() };
-        let server = TestServer::start(setup).await;
-        let mut options = options(&server);
-        options.password = None;
-        options.known_hosts.add("127.0.0.1", server.port, &server.key);
-        let (commands, mut events) = connect(options, &tokio::runtime::Handle::current());
-        loop {
-            match events.recv().await.unwrap() {
-                Event::Ask(Question::Prompts { reply, .. }) => reply.send(vec![answer.to_owned().into()]).unwrap(),
-                Event::Connected(_) => break,
-                _ => {}
-            }
-        }
-        let (mut files, desk) = files_pair();
-        commands.send(Command::Files(desk)).unwrap();
-        files.asks.send(Ask::List { path: path("/"), ticket: 1 }).unwrap();
-        assert!(matches!(files.told.recv().await, Some(Told::Listed { result: Ok(l), .. }) if l.entries.len() == 1));
-        assert_eq!(server.seen(), logins);
-        // Both end with the tab.
-        commands.send(Command::Close).unwrap();
-        while files.told.recv().await.is_some() {}
-    }
-}
-
-/// A slow line to a server: this many bytes per second in each direction, shared by all connections.
-async fn slow_line(port: u16, rate: u64) -> u16 {
-    use tokio::net::TcpSocket;
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.set_recv_buffer_size(32 * 1024).unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let listener = socket.listen(8).unwrap();
-    let here = listener.local_addr().unwrap().port();
-    let lines = [Arc::new(tokio::sync::Mutex::new(())), Arc::new(tokio::sync::Mutex::new(()))];
-    tokio::spawn(async move {
-        while let Ok((near, _)) = listener.accept().await {
-            let socket = TcpSocket::new_v4().unwrap();
-            socket.set_recv_buffer_size(32 * 1024).unwrap();
-            let far = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
-            let (near_read, near_write) = near.into_split();
-            let (far_read, far_write) = far.into_split();
-            for (mut read, mut write, line) in [(near_read, far_write, &lines[0]), (far_read, near_write, &lines[1])] {
-                let line = line.clone();
-                tokio::spawn(async move {
-                    let mut buffer = vec![0; 8 * 1024];
-                    while let Ok(n @ 1..) = read.read(&mut buffer).await {
-                        let turn = line.lock().await;
-                        tokio::time::sleep(Duration::from_micros(n as u64 * 1_000_000 / rate)).await;
-                        drop(turn);
-                        if write.write_all(&buffer[..n]).await.is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        }
-    });
-    here
-}
-
-/// How long typing takes to come back, in milliseconds: the middle and the longest of a few.
-async fn typing(commands: &mpsc::UnboundedSender<Command>, events: &mut mpsc::Receiver<Event>) -> (u128, u128) {
-    let mut times = Vec::new();
-    for _ in 0..15 {
-        let start = std::time::Instant::now();
-        commands.send(Command::Input(b"k".to_vec())).unwrap();
-        while !matches!(events.recv().await.unwrap(), Event::Output(d) if d.contains(&b'k')) {}
-        times.push(start.elapsed().as_millis());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    times.sort();
-    (times[times.len() / 2], times[times.len() - 1])
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "measures"]
-async fn typing_while_copying() {
+async fn files_ask_and_tidy_up() {
     let (there, here) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    make(&there, "down", &vec![1; 60_000_000]);
-    make(&here, "up", &vec![1; 60_000_000]);
-    let setup = file_server::Setup { root: there.path().into(), ..Default::default() };
-    let server = TestServer::start(Setup { files: Some(setup), ..Default::default() }).await;
-    let port = slow_line(server.port, 1_000_000).await;
-    let open = async || {
-        let mut options = options(&server);
-        options.port = port;
-        options.known_hosts.add("127.0.0.1", port, &server.key);
-        let (commands, mut events) = connect(options, &tokio::runtime::Handle::current());
-        while !matches!(events.recv().await.unwrap(), Event::Connected(_)) {}
-        (commands, events)
-    };
-    let (commands, mut events) = open().await;
-    println!("idle {:?}", typing(&commands, &mut events).await);
-    for up in [true, false] {
-        let (files, desk) = files_pair();
-        commands.send(Command::Files(desk)).unwrap();
-        files.asks.send(if up {
-            Ask::Upload { from: vec![here.path().join("up")], to: path("/") }
-        } else {
-            Ask::Download { from: vec![path("/down")], to: here.path().into() }
-        }).unwrap();
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        println!("upload {up} {:?}", typing(&commands, &mut events).await);
-        drop(files);
-        tokio::time::sleep(Duration::from_secs(4)).await;
+    make(&here, "up", &vec![7; 8_000_000]);
+    let files = file_server::Setup { root: there.path().into(), slow: Duration::from_millis(20), ..Default::default() };
+    let methods = vec![russh::MethodKind::KeyboardInteractive];
+    let server = TestServer::start(Setup { files: Some(files), methods, ask: tests::Ask::Code, ..Default::default() }).await;
+    let mut options = options(&server);
+    (options.password, options.files) = (None, true);
+    let (commands, mut events) = connect(options, &tokio::runtime::Handle::current());
+    loop {
+        match events.recv().await.unwrap() {
+            Event::Ask(Question::HostKey { reply, .. }) => reply.send(true).unwrap(),
+            Event::Ask(Question::Prompts { reply, .. }) => reply.send(vec!["123456".to_owned().into()]).unwrap(),
+            Event::Connected(_) => break,
+            _ => {}
+        }
     }
+    let (Files { asks, mut told }, desk) = super::files();
+    commands.send(Command::Files(desk)).unwrap();
+    asks.send(Ask::Upload { from: vec![here.path().join("up")], to: path("/") }).unwrap();
+    while !matches!(told.recv().await.unwrap(), Told::Jobs(jobs) if jobs[0].done > 0) {}
+    assert_eq!(all(&there), ["up.1.part"]);
+    drop((asks, told, commands));
+    // No shell was opened, so there is no output.
+    let end = loop {
+        match events.recv().await {
+            Some(Event::Link(_)) => {}
+            end => break end,
+        }
+    };
+    assert!(matches!(end, Some(Event::Closed(_))), "{end:?}");
+    assert_eq!(all(&there), [""; 0]);
 }
 
 /// OpenSSH's own file server, as it comes with Git for Windows, instead of the one made for these tests.
@@ -425,14 +342,22 @@ async fn openssh_agrees() {
     if !program.exists() {
         return;
     }
-    let mut child = tokio::process::Command::new(program)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let pipe = tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
-    let sftp = Arc::new(SftpSession::new(pipe).await.unwrap());
+    let start = || {
+        let mut child = tokio::process::Command::new(program)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pipe = tokio::io::join(child.stdout.take().unwrap(), child.stdin.take().unwrap());
+        (child, pipe)
+    };
+    let (mut first, pipe) = start();
+    let files = SftpSession::new(pipe).await.unwrap();
+    let (mut second, pipe) = start();
+    let folders = RawSftpSession::new(pipe);
+    folders.init().await.unwrap();
+    let sftp = Arc::new(Server { files, folders });
     let (there, here) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let root = path(&format!("/{}", there.path().to_string_lossy().replace('\\', "/").replacen(':', "", 1)));
     let big: Vec<u8> = (0..2_000_000u32).map(|n| (n % 251) as u8).collect();
@@ -440,25 +365,168 @@ async fn openssh_agrees() {
     make(&here, "d/deep/small", b"new");
     make(&there, "d/deep/small", b"old and longer");
     let (_stop, stopped) = watch::channel(false);
-    let copy = |id, replace| Copy {
+    let copy = |id, replace, asked| Copy {
         sftp: sftp.clone(),
         id,
         replace,
+        asked,
         progress: Progress { done: Arc::default(), total: Arc::default(), stop: stopped.clone() },
     };
     let to = root.join("d");
-    let clash = copy(1, None).upload(here.path().join("d"), to.clone()).await;
-    assert!(matches!(clash, Err(Halt::Exists(names)) if names == ["small"]));
-    copy(2, Some(true)).upload(here.path().join("d"), to.clone()).await.unwrap();
+    let clash = copy(1, None, Places::new()).upload(here.path().join("d"), to.clone()).await;
+    let Err(Halt::Exists(names, asked)) = clash else { panic!("{clash:?}") };
+    assert_eq!(names, ["small"]);
+    copy(2, Some(true), asked).upload(here.path().join("d"), to.clone()).await.unwrap();
     assert_eq!(all(&there), ["d", "d/big", "d/deep", "d/deep/small"]);
     assert_eq!(get(&there, "d/deep/small"), b"new");
-    copy(3, None).download(to.clone(), here.path().join("back")).await.unwrap();
+    copy(3, None, Places::new()).download(to.clone(), here.path().join("back")).await.unwrap();
     assert!(get(&here, "back/big") == big);
     let listing = list(&sftp, to.clone()).await.unwrap();
     assert_eq!(listing.entries.len(), 2);
     assert!(listing.entries.iter().any(|e| e.name == "big" && e.size == 2_000_000 && e.kind == Kind::File));
+    assert!(listing.entries.iter().all(|e| e.permissions.len() == 10 && !e.owner.is_empty()), "{listing:?}");
     let renamed = root.join("e");
     assert!(matches!(answer(&sftp, Ask::Rename { from: to.clone(), to: renamed.clone() }).await, Told::Changed(Ok(()))));
     delete(&sftp, renamed).await.unwrap();
     assert_eq!(all(&there), [""; 0]);
+    let _ = (first.kill().await, second.kill().await);
+}
+
+/// Saying yes to one file is not a yes to others that came later.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_only_counts_for_what_was_asked() {
+    let mut w = Window::open(|_| {}).await;
+    for name in ["d/a", "d/b"] {
+        make(&w.there, name, b"there");
+        make(&w.here, name, b"here");
+    }
+    fs::remove_file(w.here.path().join("d/b")).unwrap();
+    let jobs = w.download(&["/d"]).await;
+    assert_eq!(jobs[0].state, State::Exists(vec!["a".into()]));
+    make(&w.here, "d/b", b"precious");
+    w.ask(Ask::Decide { id: jobs[0].id, replace: true });
+    assert_eq!(w.settled().await[0].state, State::Exists(vec!["b".into()]));
+    assert_eq!((get(&w.here, "d/a"), get(&w.here, "d/b")), (b"here".to_vec(), b"precious".to_vec()));
+    w.ask(Ask::Decide { id: jobs[0].id, replace: true });
+    assert_eq!(w.settled().await[0].state, DONE);
+    assert_eq!((get(&w.here, "d/a"), get(&w.here, "d/b")), (b"there".to_vec(), b"there".to_vec()));
+
+    // The same towards the server.
+    fs::remove_file(w.there.path().join("d/b")).unwrap();
+    let id = w.upload(&["d"], "/").await[1].id;
+    make(&w.there, "d/b", b"precious");
+    w.ask(Ask::Decide { id, replace: true });
+    assert_eq!(w.settled().await[1].state, State::Exists(vec!["b".into()]));
+    assert_eq!(get(&w.there, "d/b"), b"precious");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_never_ends_is_given_up() {
+    let mut w = Window::open(|f| (f.odd, f.endless) = (vec![b"a" as &[u8], b"b"], true)).await;
+    assert_eq!(w.list("/odd").await.unwrap_err(), "/odd: There are too many files.");
+    assert_eq!(w.download(&["/odd"]).await[0].state, State::Failed("There are too many files.".into()));
+    assert_eq!(w.changed(Ask::Delete(vec![path("/odd")])).await.unwrap_err(), "odd: There are too many files.");
+    // Everything else still works.
+    make(&w.there, "x", b"x");
+    assert_eq!(w.list("/").await.unwrap().entries.len(), 1);
+}
+
+#[test]
+fn owners_and_permissions_are_described() {
+    let line = "-rwsr-xr-t    1 root     adm      54256 Jan  1 00:00 a name";
+    assert_eq!(owner(line), Some(("root".into(), "adm".into())));
+    assert_eq!(owner("-rw-r--r--    1 first last staff 12 Jan 1 00:00 x"), None);
+    assert_eq!(owner(""), None);
+    let mut m = Metadata { uid: Some(0), gid: Some(4), ..Metadata::empty() };
+    assert_eq!((owner_text(&m), permission_text(&m)), ("0:4".into(), String::new()));
+    let modes = [(0o104755, "-rwsr-xr-x"), (0o041777, "drwxrwxrwt"), (0o120777, "lrwxrwxrwx"), (0o102640, "-rw-r-S---"), (0o644, "-rw-r--r--")];
+    for (mode, text) in modes {
+        m.permissions = Some(mode);
+        assert_eq!(permission_text(&m), text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broken_links_are_marked() {
+    let mut w = Window::open(|f| f.links = vec![("/good", "/x"), ("/bad", "/nowhere")]).await;
+    make(&w.there, "x", b"x");
+    let entries = w.list("/").await.unwrap().entries;
+    let find = |name: &str| entries.iter().find(|e| e.name == name).unwrap();
+    assert!(find("good").link && !find("good").broken && find("good").kind == Kind::File);
+    assert!(find("bad").link && find("bad").broken);
+    assert!(!find("x").link && !find("x").broken);
+    assert_eq!(find("x").owner, "web:staff");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edited_file_goes_back_only_over_the_version_it_came_from() {
+    let mut w = Window::open(|_| {}).await;
+    make(&w.there, "x", b"one");
+    let local = w.here.path().join("x");
+    w.ask(Ask::Fetch { path: path("/x"), to: local.clone(), ticket: 1 });
+    let first = loop {
+        if let Told::Fetched { ticket: 1, result } = w.next().await {
+            break result.unwrap();
+        }
+    };
+    assert_eq!(get(&w.here, "x"), b"one");
+    async fn save(w: &mut Window, from: &Path, expected: Option<Stamp>) -> Saved {
+        w.ask(Ask::Save { from: from.into(), to: path("/x"), expected, ticket: 2 });
+        loop {
+            if let Told::Saved { ticket: 2, result } = w.next().await {
+                return result.unwrap();
+            }
+        }
+    }
+    make(&w.here, "x", b"two!");
+    let Saved::Done(second) = save(&mut w, &local, Some(first)).await else { panic!() };
+    assert_eq!((get(&w.there, "x"), second.size), (b"two!".to_vec(), 4));
+    // Someone else changes it.
+    make(&w.there, "x", b"theirs");
+    let Saved::Changed(Some(now)) = save(&mut w, &local, Some(second)).await else { panic!() };
+    assert_eq!(get(&w.there, "x"), b"theirs");
+    assert!(matches!(save(&mut w, &local, Some(now)).await, Saved::Done(_)));
+    assert_eq!(get(&w.there, "x"), b"two!");
+    fs::remove_file(w.there.path().join("x")).unwrap();
+    assert_eq!(save(&mut w, &local, Some(now)).await, Saved::Changed(None));
+    assert!(matches!(save(&mut w, &local, None).await, Saved::Done(_)));
+    assert_eq!((all(&w.there), all(&w.here)), (vec!["x".to_string()], vec!["x".to_string()]));
+}
+
+/// What Explorer reads when files are dragged to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_can_be_read_from_outside() {
+    let mut w = Window::open(|f| f.odd = vec![b"..", b"a:b", b"x/../../y"]).await;
+    let big: Vec<u8> = (0..700_000u32).map(|n| (n % 251) as u8).collect();
+    make(&w.there, "d/deep/big", &big);
+    let source = loop {
+        if let Told::Ready(source) = w.next().await {
+            break source;
+        }
+    };
+    let reads = tokio::task::spawn_blocking(move || {
+        let (items, left_out) = source.everything(&[path("/d"), path("/odd")]).unwrap();
+        let names: Vec<_> = items.iter().map(|i| i.to.to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!((names, left_out), (["d", "d/deep", "d/deep/big", "odd", "odd/a_b"].map(String::from).to_vec(), 0));
+        assert_eq!((items[2].size, items[0].from.is_none()), (700_000, true));
+        let read = |path: &str, at| {
+            let (mut reader, mut all) = (source.read(path.into(), at), Vec::<u8>::new());
+            loop {
+                let mut part = vec![0; 100_000];
+                let n = reader.read(&mut part)?;
+                all.extend(&part[..n]);
+                if n < part.len() {
+                    return Ok::<_, String>(all);
+                }
+            }
+        };
+        assert!(read("/d/deep/big", 0).unwrap() == big && read("/d/deep/big", 5).unwrap() == big[5..]);
+        assert_eq!(read("/missing", 0), Err("It does not exist.".into()));
+        source
+    });
+    let source = reads.await.unwrap();
+    // Never the end of a file when it is the end of the connection.
+    drop(w);
+    let end = tokio::task::spawn_blocking(move || source.read("/d/deep/big".into(), 0).read(&mut [0; 10]));
+    assert!(end.await.unwrap().is_err());
 }

@@ -22,6 +22,8 @@ pub struct Setup {
     pub fixed: &'static str,
     /// Names listed in "/odd", as a hostile server could.
     pub odd: Vec<&'static [u8]>,
+    /// The folder "/odd" never ends.
+    pub endless: bool,
     /// How long each read and write takes.
     pub slow: Duration,
     pub posix_rename: bool,
@@ -31,6 +33,7 @@ enum Open {
     File(fs::File),
     Memory(&'static [u8]),
     Folder(Option<Vec<File>>),
+    Endless(Vec<File>),
 }
 
 pub struct FileServer {
@@ -212,13 +215,15 @@ impl Handler for FileServer {
         if path == "/odd" {
             let names = self.setup.odd.iter().map(|n| Ok(File { filename: SftpString::from(*n), longname: String::new(), attrs: self.attrs("/odd/x")? }));
             let names = names.collect::<Reply<_>>()?;
-            return Ok(self.keep(id, Open::Folder(Some(names))));
+            let open = if self.setup.endless { Open::Endless(names) } else { Open::Folder(Some(names)) };
+            return Ok(self.keep(id, open));
         }
         let mut names = Vec::new();
         for entry in fs::read_dir(self.local(&path)).map_err(failed)? {
             let name = entry.map_err(failed)?.file_name().to_string_lossy().into_owned();
             let attrs = self.attrs(&format!("{}/{name}", path.trim_end_matches('/')))?;
-            names.push(File { filename: name.into(), longname: String::new(), attrs });
+            let longname = format!("-rw-r--r--    1 web      staff    {:8} Jan  1 00:00 {name}", attrs.size.unwrap_or(0));
+            names.push(File { filename: name.into(), longname, attrs });
         }
         for (link, _) in &self.setup.links {
             let (folder, name) = link.rsplit_once('/').unwrap_or_default();
@@ -231,6 +236,7 @@ impl Handler for FileServer {
 
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Reply<Name> {
         match self.open.get_mut(&number(&handle)) {
+            Some(Open::Endless(files)) => Ok(Name { id, files: files.clone() }),
             Some(Open::Folder(names)) => names.take().filter(|n| !n.is_empty()).map(|files| Name { id, files }).ok_or(StatusCode::Eof.into()),
             _ => Err(StatusCode::Failure.into()),
         }
