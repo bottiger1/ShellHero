@@ -164,7 +164,7 @@ impl server::Handler for Peer {
 
     async fn auth_keyboard_interactive<'a>(&'a mut self, _: &str, _: &str, response: Option<Response<'a>>) -> Result<Auth, Self::Error> {
         let prompt = |text: &'static str| Auth::Partial {
-            name: "SshTabs: unlock your key".into(),
+            name: "ShellHero: unlock your key".into(),
             instructions: "Type your\x1b[31m passphrase".into(),
             prompts: vec![(Cow::Borrowed(text), false)].into(),
         };
@@ -570,7 +570,7 @@ net_test!(server_text_is_kept_apart_from_the_apps_own, {
     let mut tab = Tab::open(&server, |o| o.password = None);
     let Question::Prompts { title, from_server, .. } = tab.question().await else { panic!() };
     assert_eq!(title, "Log in as me");
-    assert_eq!(from_server.unwrap(), "SshTabs: unlock your key\nType your[31m passphrase");
+    assert_eq!(from_server.unwrap(), "ShellHero: unlock your key\nType your[31m passphrase");
 });
 
 net_test!(typed_password_retries_then_stops, {

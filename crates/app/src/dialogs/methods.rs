@@ -13,7 +13,7 @@ use gpui_kit::{
     },
     div, prelude::*,
 };
-use sshtabs_core::ssh::{Advice, advice, is_post_quantum, methods};
+use shellhero_core::ssh::{Advice, advice, is_post_quantum, methods};
 
 use super::{buttons, cancel, column, heading, hint, line, problem};
 use crate::shared::Shared;

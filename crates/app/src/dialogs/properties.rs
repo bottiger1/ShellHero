@@ -10,7 +10,7 @@ use gpui_kit::{
     },
     div, prelude::*, px,
 };
-use sshtabs_core::ssh::sftp::{self, About, Ask, Change, Entry, Fact, Inside, Kind, RemotePath, Scope};
+use shellhero_core::ssh::sftp::{self, About, Ask, Change, Entry, Fact, Inside, Kind, RemotePath, Scope};
 use tokio::sync::mpsc::unbounded_channel;
 
 use super::{buttons, cancel, choices, column, heading, problem, row, sheet, text, value};

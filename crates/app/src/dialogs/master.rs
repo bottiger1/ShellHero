@@ -11,7 +11,7 @@ use gpui_kit::{
     },
     div, prelude::*, px,
 };
-use sshtabs_core::store::{MasterError, Store};
+use shellhero_core::store::{MasterError, Store};
 use zeroize::Zeroizing;
 
 use super::{buttons, cancel, choices, column, hint, problem, row, secret};

@@ -1,6 +1,6 @@
-/// The name the program shows. To rename it, change it here. The names of its files stay, or it would
-/// not find the saved servers any more.
-pub const APP_NAME: &str = "SshTabs";
+/// The name the program shows. The file with the saved servers has its name in `store`, which must
+/// also know the former one, or it would not find them any more.
+pub const APP_NAME: &str = "ShellHero";
 
 pub mod import;
 pub mod keys;

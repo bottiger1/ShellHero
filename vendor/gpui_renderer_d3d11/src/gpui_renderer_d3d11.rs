@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
 
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
-// SshTabs change: see directx_devices.rs.
+// ShellHero change: see directx_devices.rs.
 pub use directx_devices::force_software_rendering;
 pub use directx_renderer::D3D11Renderer;
 

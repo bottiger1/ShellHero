@@ -10,7 +10,7 @@ use std::{
     sync::Mutex,
 };
 
-use sshtabs_core::APP_NAME;
+use shellhero_core::APP_NAME;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 const LIMIT: u64 = 256 * 1024;
@@ -53,11 +53,11 @@ impl log::Log for Log {
     fn flush(&self) {}
 }
 
-/// Problems go to `SshTabs.log` in this folder. Without a log the app works the same.
+/// Problems go to `ShellHero.log` in this folder. Without a log the app works the same.
 pub fn start(dir: &Path) {
-    let path = dir.join("SshTabs.log");
+    let path = dir.join("ShellHero.log");
     if fs::metadata(&path).is_ok_and(|m| m.len() > LIMIT) {
-        let _ = fs::rename(&path, dir.join("SshTabs.old.log"));
+        let _ = fs::rename(&path, dir.join("ShellHero.old.log"));
     }
     let log: &'static Log = Box::leak(Box::new(Log { path, file: Mutex::new(None) }));
     if log::set_logger(log).is_ok() {
@@ -74,13 +74,13 @@ pub fn start(dir: &Path) {
 mod tests {
     #[test]
     fn panics_are_logged_without_their_message() {
-        let dir = std::env::temp_dir().join(format!("sshtabs-log-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shellhero-log-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         super::start(&dir);
-        assert!(!dir.join("SshTabs.log").exists());
+        assert!(!dir.join("ShellHero.log").exists());
         let _ = std::thread::spawn(|| panic!("hunter2")).join();
         let _ = std::panic::take_hook();
-        let text = std::fs::read_to_string(dir.join("SshTabs.log")).unwrap();
+        let text = std::fs::read_to_string(dir.join("ShellHero.log")).unwrap();
         assert!(text.contains("errors.rs") && !text.contains("hunter2"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }

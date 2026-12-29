@@ -1,7 +1,7 @@
 //! What every part of the window shares: saved data, settings and the network runtime.
 
 use gpui_kit::{App, BorrowAppContext as _, ClipboardItem, Global, SharedString};
-use sshtabs_core::store::{Settings, Store};
+use shellhero_core::store::{Settings, Store};
 use tokio::runtime::Handle;
 
 pub struct Shared {

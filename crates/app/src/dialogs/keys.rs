@@ -1,4 +1,4 @@
-//! Making, adding and exporting the private keys kept in SshTabs.
+//! Making, adding and exporting the private keys kept in ShellHero.
 
 use std::{
     path::{Path, PathBuf},
@@ -14,7 +14,7 @@ use gpui_kit::{
     },
     div, prelude::*,
 };
-use sshtabs_core::{
+use shellhero_core::{
     keys::{self, KeyError, KeyKind, KeyPair},
     ssh::known_hosts::ssh_dir,
     store::StoredKey,

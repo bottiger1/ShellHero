@@ -6,8 +6,8 @@ use std::{
 };
 
 use gpui_kit::{App, Bounds};
-use sshtabs::{dialogs, errors, hotkeys, platform::{ask, tell}, shared::Shared, workspace};
-use sshtabs_core::{
+use shellhero::{dialogs, errors, hotkeys, platform::{ask, tell}, shared::Shared, workspace};
+use shellhero_core::{
     APP_NAME,
     ssh::known_hosts::OpenSshFile,
     store::{Drawing, Store, StoreError},
@@ -43,6 +43,7 @@ fn open_store() -> Option<Store> {
 
 /// Two copies of the app would overwrite each other's saved servers.
 fn only_copy() -> Option<File> {
+    // The name is still the former one, so that both versions cannot run in one folder.
     // Not beside the program, to keep that folder tidy. The name stands for the folder.
     let mut name = DefaultHasher::new();
     Store::default_dir().to_string_lossy().to_lowercase().hash(&mut name);
@@ -83,11 +84,11 @@ fn main() {
         gpui_renderer_d3d11::force_software_rendering();
     }
     let handle = runtime.handle().clone();
-    gpui_kit::application().with_assets(sshtabs::icons::Icons).run(move |cx: &mut App| {
+    gpui_kit::application().with_assets(shellhero::icons::Icons).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         cx.set_global(Shared { store, runtime: handle, zoom: 0. });
         hotkeys::init(cx);
-        let limit = |cx: &mut App| sshtabs_core::ssh::sftp::limit_all(u64::from(Shared::settings(cx).speed_limit) << 10);
+        let limit = |cx: &mut App| shellhero_core::ssh::sftp::limit_all(u64::from(Shared::settings(cx).speed_limit) << 10);
         limit(cx);
         cx.observe_global::<Shared>(limit).detach();
         workspace::open_window(Bounds::centered(None, workspace::WINDOW, cx), None, cx, |workspace, window, cx| {
@@ -98,7 +99,7 @@ fn main() {
                     match Shared::change(cx, |store| store.settings.import_offered = true) {
                         Ok(()) if offer => dialogs::import::open(window, cx),
                         Ok(()) => {}
-                        Err(e) => sshtabs::alert(&e, cx),
+                        Err(e) => shellhero::alert(&e, cx),
                     }
                 });
             }

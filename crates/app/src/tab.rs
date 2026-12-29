@@ -18,7 +18,7 @@ use gpui_kit::{
     },
     Entity, actions, canvas, div, point, prelude::*, px, size,
 };
-use sshtabs_core::{
+use shellhero_core::{
     APP_NAME,
     live::{self, FromTab, ToTab},
     pacer::{Pacer, WindowState, on_battery},
@@ -36,7 +36,7 @@ use crate::{
     terminal_view::{Painter, hsla},
 };
 
-actions!(terminal, [Copy, Paste, Find, FindNext, FindPrevious, FindClose]);
+actions!(terminal, [Copy, Paste, ClearBuffer, Find, FindNext, FindPrevious, FindClose]);
 
 /// Space around the text, so it does not touch the window's edge.
 const PADDING: Pixels = px(4.);
@@ -133,6 +133,8 @@ pub struct TabView {
     composing: Option<String>,
     held: Option<term::Button>,
     dragging_bar: bool,
+    /// The mouse is over the scrollbar.
+    over_bar: bool,
     focus: FocusHandle,
     /// The window it is in. A tab can move to another one.
     window: AnyWindowHandle,
@@ -220,6 +222,7 @@ impl TabView {
             composing: None,
             held: None,
             dragging_bar: false,
+            over_bar: false,
             focus,
             window: window.window_handle(),
             _subscriptions: subscriptions,
@@ -260,6 +263,7 @@ impl TabView {
         self.waiting = None;
         self.held = None;
         self.dragging_bar = false;
+        self.over_bar = false;
         self.composing = None;
         if let Some(files) = &self.files {
             files.update(cx, |files, cx| files.move_to(window, cx));
@@ -460,6 +464,8 @@ impl TabView {
     fn receive(&mut self, message: FromTab, window: &mut Window, cx: &mut Context<Self>) {
         match message {
             FromTab::Frame(frame) => {
+                // Without history there is no bar that could tell when the mouse leaves it.
+                self.over_bar &= frame.position.has_history();
                 self.frame = Some(frame);
                 self.asked = false;
                 cx.notify();
@@ -629,7 +635,9 @@ impl TabView {
         let focused = self.focus.is_focused(window) && window.is_window_active();
         if let (Some(frame), Some(painter)) = (&self.frame, &mut self.painter) {
             painter.paint(frame, self.area, focused, self.composing.as_deref(), window, cx);
-            if let Some((_, thumb)) = scrollbar(frame, outer) {
+            // At the newest line it is only in the way.
+            let wanted = frame.position.is_scrolled_up() || self.over_bar || self.dragging_bar;
+            if let Some((_, thumb)) = scrollbar(frame, outer).filter(|_| wanted) {
                 window.paint_quad(gpui_kit::fill(thumb, hsla(frame.fg).opacity(0.35)).corner_radii(px(5.)));
             }
         }
@@ -677,7 +685,9 @@ impl TabView {
     }
 
     fn mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window) {
-        self.dragging_bar = false;
+        if std::mem::take(&mut self.dragging_bar) {
+            window.refresh();
+        }
         if self.held.is_some() && button(e.button) == self.held {
             let b = self.held.take().unwrap();
             self.mouse(MouseAction::Release(b), e.position, e.modifiers, window);
@@ -753,6 +763,43 @@ impl TabView {
             shared::notice(shared::amount("Pasted", &text), cx);
             self.send(ToTab::Paste(text));
         }
+    }
+
+    // --- History
+
+    fn clear_buffer(&mut self, _: &ClearBuffer, _: &mut Window, cx: &mut Context<Self>) {
+        self.send(ToTab::ClearBuffer);
+        // Most matches are gone, so they are counted again.
+        if let Some(bar) = &self.find {
+            self.send(ToTab::Find(bar.input.read(cx).value().to_string()));
+        }
+    }
+
+    /// Shown while the newest lines are out of sight.
+    fn render_jump(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.frame.as_ref().filter(|f| self.files.is_none() && f.position.is_scrolled_up())?;
+        Some(
+            div()
+                .absolute()
+                .bottom_3()
+                .right(SCROLLBAR + px(12.))
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().popover)
+                .shadow_md()
+                // The wheel keeps scrolling the terminal under it.
+                .block_mouse_except_scroll()
+                .child(
+                    Button::new("jump-to-latest")
+                        .outline()
+                        .small()
+                        .icon(IconName::ArrowDown)
+                        .label("Jump to latest")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.send(ToTab::ScrollToBottom);
+                            this.focus.focus(window, cx);
+                        })),
+                ),
+        )
     }
 
     // --- Find
@@ -1052,7 +1099,7 @@ impl TabView {
         let (measure, draw, menu) = (cx.entity(), cx.entity(), cx.entity());
         let open = self.is_connected();
         // Only for the mouse pointer and the highlight. The clicks are handled by the terminal.
-        let bar = self.frame.as_ref().filter(|f| f.position.total > f.position.shown).map(|f| {
+        let bar = self.frame.as_ref().filter(|f| f.position.has_history()).map(|f| {
             let ink = hsla(f.fg);
             div()
                 .id("scrollbar")
@@ -1063,6 +1110,10 @@ impl TabView {
                 .w(SCROLLBAR)
                 .cursor_pointer()
                 .hover(move |s| s.bg(ink.opacity(0.12)))
+                .on_hover(cx.listener(|this, over, _, cx| {
+                    this.over_bar = *over;
+                    cx.notify();
+                }))
         });
         div()
             .id("terminal")
@@ -1074,6 +1125,7 @@ impl TabView {
             .map(|d| if self.dragging_bar { d.cursor_pointer() } else { d.cursor_text() })
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::clear_buffer))
             .on_action(cx.listener(Self::find))
             .on_key_down(cx.listener(Self::key_down))
             .on_any_mouse_down(cx.listener(Self::mouse_down))
@@ -1107,12 +1159,18 @@ impl TabView {
                 if this.program_has_mouse(window) {
                     return m;
                 }
+                let full_screen = this.frame.as_ref().is_none_or(|f| f.full_screen);
                 let has_text = this.frame.as_ref().is_some_and(|f| f.has_selection);
                 m.action_context(this.focus.clone())
                     .item(PopupMenuItem::new("Paste").action(Box::new(Paste)).disabled(!open))
                     .item(PopupMenuItem::new("Copy").action(Box::new(Copy)).disabled(!has_text))
                     .separator()
                     .item(PopupMenuItem::new("Find").action(Box::new(Find)))
+                    .item(
+                        PopupMenuItem::new("Clear buffer")
+                            .action(Box::new(ClearBuffer))
+                            .disabled(full_screen),
+                    )
             })
             .into_any_element()
     }
@@ -1139,13 +1197,14 @@ impl Render for TabView {
             None => self.render_terminal(cx),
         };
         let find = self.find.as_ref().map(|bar| self.render_find(bar, cx));
+        let jump = self.render_jump(cx);
         let question = self.asking.as_ref().map(|q| self.render_question(q, cx));
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(background)
-            .child(div().relative().flex_1().min_h_0().child(content).children(find).children(question))
+            .child(div().relative().flex_1().min_h_0().child(content).children(jump).children(find).children(question))
             .children(self.render_bar(cx))
     }
 }

@@ -22,10 +22,12 @@ pub struct Command {
 
 const TERMINAL: Option<&str> = Some("Terminal");
 
-pub const COMMANDS: [Command; 9] = [
+pub const COMMANDS: [Command; 10] = [
     Command { id: "paste", label: "Paste", usual: &["ctrl-shift-v"], terminal: true, action: || Box::new(tab::Paste) },
     Command { id: "copy", label: "Copy", usual: &["ctrl-shift-c"], terminal: true, action: || Box::new(tab::Copy) },
     Command { id: "find", label: "Find", usual: &["ctrl-shift-f"], terminal: false, action: || Box::new(tab::Find) },
+    // No keys of its own, as they would be missing for the server.
+    Command { id: "clear-buffer", label: "Clear buffer", usual: &[], terminal: true, action: || Box::new(tab::ClearBuffer) },
     Command { id: "next-tab", label: "Next tab", usual: &["ctrl-tab"], terminal: false, action: || Box::new(NextTab) },
     Command { id: "previous-tab", label: "Previous tab", usual: &["ctrl-shift-tab"], terminal: false, action: || Box::new(PreviousTab) },
     Command { id: "close-tab", label: "Close tab", usual: &["ctrl-shift-w"], terminal: false, action: || Box::new(CloseTab) },

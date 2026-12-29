@@ -5,7 +5,7 @@ use std::{
     time::SystemTime,
 };
 
-use sshtabs_core::ssh::sftp::{Pace, RemotePath, Stamp};
+use shellhero_core::ssh::sftp::{Pace, RemotePath, Stamp};
 
 /// Tells one version of the copy on this PC from another.
 pub type Version = (SystemTime, u64);

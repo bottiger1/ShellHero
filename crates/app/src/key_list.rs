@@ -1,4 +1,4 @@
-//! The tab with the private keys: those kept in SshTabs, and files that are still in use.
+//! The tab with the private keys: those kept in ShellHero, and files that are still in use.
 
 use std::path::PathBuf;
 
@@ -12,7 +12,7 @@ use gpui_kit::{
     },
     div, prelude::*, px,
 };
-use sshtabs_core::{
+use shellhero_core::{
     APP_NAME,
     keys::inspect,
     store::{KeyChoice, Store, StoredKey},
@@ -251,7 +251,7 @@ pub fn page(cx: &mut App) -> Entity<KeyList> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sshtabs_core::store::Server;
+    use shellhero_core::store::Server;
 
     #[test]
     fn keys_say_what_uses_them() {

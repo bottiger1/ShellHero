@@ -13,7 +13,7 @@ use std::{
     },
 };
 
-use sshtabs_core::ssh::sftp::{Item, RemotePath, Source};
+use shellhero_core::ssh::sftp::{Item, RemotePath, Source};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::{
     Win32::{
@@ -404,7 +404,7 @@ impl Stream {
             }
             Err(why) => {
                 // An error, never an early end, or half a file would look complete.
-                let _ = self.tell.send(format!("{}: {why}", sshtabs_core::ssh::sftp::name_of(&self.from)));
+                let _ = self.tell.send(format!("{}: {why}", shellhero_core::ssh::sftp::name_of(&self.from)));
                 Err(E_FAIL.into())
             }
         }

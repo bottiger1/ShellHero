@@ -25,7 +25,7 @@ use gpui_kit::{
     },
     div, prelude::*, px,
 };
-use sshtabs_core::store::Secret;
+use shellhero_core::store::Secret;
 
 /// Opens a dialog around a view, which closes itself with `window.close_dialog(cx)`.
 /// Enter in one of its fields runs `enter`.

@@ -7,7 +7,7 @@ use gpui_kit::{
     component::{ActiveTheme as _, WindowExt as _, scroll::ScrollableElement as _},
     div, prelude::*, px, uniform_list,
 };
-use sshtabs_core::{APP_NAME, store::Store};
+use shellhero_core::{APP_NAME, store::Store};
 
 use super::{column, heading, hint};
 
@@ -55,7 +55,7 @@ impl Render for About {
             .child(div().child(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"))))
             .child(hint("A simple tabbed SSH client. The terminal is Ghostty's.", cx))
             .child(hint(
-                format!("Servers and settings are kept in {}.", Store::default_dir().join("SshTabs.json").display()),
+                format!("Servers and settings are kept in {}.", Store::default_dir().join("ShellHero.json").display()),
                 cx,
             ))
             .child(heading("Licences of the libraries it uses"))

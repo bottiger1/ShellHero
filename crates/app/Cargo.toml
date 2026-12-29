@@ -1,11 +1,11 @@
 [package]
-name = "sshtabs"
+name = "shellhero"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-sshtabs-core.workspace = true
+shellhero-core.workspace = true
 gpui-kit.workspace = true
 gpui_renderer_d3d11.workspace = true
 log = "0.4"

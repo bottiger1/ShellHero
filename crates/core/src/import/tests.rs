@@ -351,7 +351,7 @@ fn trusted_keys_move_over_without_replacing_any() {
 }
 
 /// Looks at this PC's real putty-nd settings and prints counts only. Changes nothing.
-/// Run by hand: `cargo test -p sshtabs-core real_registry -- --ignored --nocapture`
+/// Run by hand: `cargo test -p shellhero-core real_registry -- --ignored --nocapture`
 #[test]
 #[ignore = "reads this PC's own settings"]
 fn real_registry_counts() {

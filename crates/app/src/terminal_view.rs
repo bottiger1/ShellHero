@@ -9,7 +9,7 @@ use gpui_kit::{
     App, BorderStyle, Bounds, Font, FontId, FontStyle, FontWeight, GlyphId, Hsla, Pixels, Point, Rgba,
     SharedString, Size, TextRun, Window, fill, font, outline, point, px, size,
 };
-use sshtabs_core::term::{Frame, Rgb, Run, Shape};
+use shellhero_core::term::{Frame, Rgb, Run, Shape};
 
 #[derive(Clone, Copy)]
 struct Glyph {

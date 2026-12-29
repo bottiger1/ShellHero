@@ -1,4 +1,4 @@
-# Builds the app into dist\SshTabs, ready to copy anywhere.
+# Builds the app into dist\ShellHero, ready to copy anywhere.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Push-Location $root
@@ -6,13 +6,13 @@ try {
     & "$PSScriptRoot\fetch-ghostty.ps1"
     # Shown by the About window: every library in the program, with the licence files it came with.
     $target = 'x86_64-pc-windows-msvc'
-    $used = cargo tree --locked -p sshtabs -e normal --target $target --prefix none -f '{p}' |
+    $used = cargo tree --locked -p shellhero -e normal --target $target --prefix none -f '{p}' |
         ForEach-Object { ($_ -split ' ')[0..1] -join ' ' } | Sort-Object -Unique
     if ($LASTEXITCODE) { throw 'Could not list the libraries.' }
     $meta = cargo metadata --locked --format-version 1 --filter-platform $target | Out-String | ConvertFrom-Json
     $texts = [ordered]@{}
     $list = foreach ($p in $meta.packages | Sort-Object name, version) {
-        if ("$($p.name) v$($p.version)" -notin $used -or $p.name -like 'sshtabs*') { continue }
+        if ("$($p.name) v$($p.version)" -notin $used -or $p.name -like 'shellhero*') { continue }
         "$($p.name) $($p.version)  -  $($p.license)  -  $($p.repository)"
         $dir = Split-Path $p.manifest_path
         Get-ChildItem $dir -File | Where-Object Name -match '^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE)' | ForEach-Object {
@@ -38,23 +38,28 @@ try {
     # Only when it changed, or everything is built again.
     if (-not (Test-Path $file) -or [IO.File]::ReadAllText($file) -cne $new) { [IO.File]::WriteAllText($file, $new) }
 
-    cargo build --release --locked -p sshtabs --bin sshtabs
+    cargo build --release --locked -p shellhero --bin shellhero
     if ($LASTEXITCODE) { throw 'The build failed.' }
 
-    # Only the program is replaced. SshTabs.json beside it holds the saved servers.
-    $dist = Join-Path $root 'dist\SshTabs'
+    # Only the program is replaced. ShellHero.json beside it holds the saved servers.
+    $dist = Join-Path $root 'dist\ShellHero'
     New-Item -ItemType Directory $dist -Force | Out-Null
-    $exe = Join-Path $dist 'SshTabs.exe'
-    $old = Join-Path $dist 'SshTabs.old.exe'
+    # From when it was called SshTabs. The program takes it over at its first start.
+    if (-not (Test-Path "$dist\ShellHero.json")) {
+        'SshTabs.json', 'SshTabs.json.bak' | ForEach-Object { Join-Path $root "dist\SshTabs\$_" } |
+            Where-Object { Test-Path $_ } | Copy-Item -Destination $dist -Force
+    }
+    $exe = Join-Path $dist 'ShellHero.exe'
+    $old = Join-Path $dist 'ShellHero.old.exe'
     Remove-Item $old -ErrorAction SilentlyContinue
-    try { Copy-Item 'target\release\sshtabs.exe' $exe -Force }
+    try { Copy-Item 'target\release\shellhero.exe' $exe -Force }
     catch [IO.IOException] {
         # It is running. Windows lets a running program be renamed, not replaced.
         Move-Item $exe $old
-        Copy-Item 'target\release\sshtabs.exe' $exe
-        Write-Host 'SshTabs is running. Close and open it to use the new version.'
+        Copy-Item 'target\release\shellhero.exe' $exe
+        Write-Host 'ShellHero is running. Close and open it to use the new version.'
     }
     # Earlier versions needed these.
     'ghostty-vt.dll', 'THIRD-PARTY-LICENSES.txt' | ForEach-Object { Remove-Item (Join-Path $dist $_) -ErrorAction SilentlyContinue }
-    Write-Host "Ready: $dist\SshTabs.exe"
+    Write-Host "Ready: $dist\ShellHero.exe"
 } finally { Pop-Location }

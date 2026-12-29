@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use sshtabs_core::{
+use shellhero_core::{
     ssh::sftp::{self, Entry, Kind, Listing, RemotePath},
     store::{FileColumn, FileList},
 };

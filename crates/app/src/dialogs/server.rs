@@ -12,7 +12,7 @@ use gpui_kit::{
     },
     div, prelude::*, px,
 };
-use sshtabs_core::{
+use shellhero_core::{
     keys::is_ppk,
     store::{KeyChoice, PqMode, Proxy, Server, Tunnel, clean_folder, read_address},
 };

@@ -34,6 +34,10 @@ pub enum ToTab {
     Theme(Theme),
     Scroll(isize),
     ScrollTo(usize),
+    /// Shows the newest lines.
+    ScrollToBottom,
+    /// Forgets the history and the screen, except the line with the cursor.
+    ClearBuffer,
     Copy,
     SelectAll,
     Find(String),
@@ -200,6 +204,8 @@ impl Worker {
             ToTab::Theme(theme) => t.set_theme(&theme)?,
             ToTab::Scroll(rows) => t.scroll(rows)?,
             ToTab::ScrollTo(top) => t.scroll_to(top)?,
+            ToTab::ScrollToBottom => t.scroll_to_bottom()?,
+            ToTab::ClearBuffer => t.clear_buffer()?,
             ToTab::Copy => {
                 if let Some(text) = t.selected_text() {
                     let _ = self.out.send(FromTab::Copy(text));

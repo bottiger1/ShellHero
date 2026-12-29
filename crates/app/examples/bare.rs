@@ -20,8 +20,8 @@ use gpui_kit::{
     ScrollEvent, Window, WindowBounds, WindowOptions, canvas, div, prelude::*, px, size,
 };
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
-use sshtabs::terminal_view::Painter;
-use sshtabs_core::term::Term;
+use shellhero::terminal_view::Painter;
+use shellhero_core::term::Term;
 
 const WARMUP: usize = 60;
 const FRAMES: usize = 1200;

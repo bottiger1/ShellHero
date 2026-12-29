@@ -1,6 +1,6 @@
 //! The master password works through one key for the whole program, so this has a process of its own.
 
-use sshtabs_core::{
+use shellhero_core::{
     keys::{KeyKind, KeyPair, generate, load_private, read_any},
     store::{KeyChoice, MasterError, Proxy, Secret, SecretError, Server, Store, StoredKey},
 };
@@ -51,8 +51,8 @@ fn master_password() {
     assert!(all(&store).iter().all(Secret::needs_master) && plain(&store) == expected);
     assert!(store.keys[0].secret.as_ref().unwrap().needs_master());
     assert_eq!(store.servers[1].password, Some(unreadable));
-    assert_eq!(text(&store, "SshTabs.json"), text(&store, "SshTabs.json.bak"));
-    assert!(!text(&store, "SshTabs.json").contains(PASSWORD));
+    assert_eq!(text(&store, "ShellHero.json"), text(&store, "ShellHero.json.bak"));
+    assert!(!text(&store, "ShellHero.json").contains(PASSWORD));
     assert!(matches!(store.set_master("another horse", false), Err(MasterError::AlreadySet)));
     assert!(store.master().unwrap().ask_always && plain(&store) == expected);
     // An open tab may still have the old form.
@@ -111,7 +111,7 @@ fn master_password() {
     for name in ["servers.json", "settings.json.bak", "themes.json"] {
         std::fs::write(old.path().join(name), "{}").unwrap();
     }
-    std::fs::write(dir.path().join("SshTabs.json.damaged"), "{").unwrap();
+    std::fs::write(dir.path().join("ShellHero.json.damaged"), "{").unwrap();
     assert_eq!(other.older_copies(Some(old.path())).len(), 3);
     assert_eq!(other.older_copies(None).len(), 1);
 

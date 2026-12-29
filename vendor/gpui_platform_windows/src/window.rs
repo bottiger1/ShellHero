@@ -989,7 +989,7 @@ impl PlatformWindow for WindowsWindow {
         self.state.is_fullscreen()
     }
 
-    // SshTabs change: draw on request, see vsync.rs.
+    // ShellHero change: draw on request, see vsync.rs.
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         Some(Rc::new(|| FRAME_DEMAND.request()))
     }
@@ -997,7 +997,7 @@ impl PlatformWindow for WindowsWindow {
     fn schedule_frame(&self) {
         FRAME_DEMAND.request();
     }
-    // End of SshTabs change.
+    // End of ShellHero change.
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.state.callbacks.request_frame.set(Some(callback));
@@ -1180,7 +1180,7 @@ impl accesskit::ActionHandler for A11yActionHandler {
     }
 }
 
-// SshTabs change: whether what is dragged over the window can be dropped there.
+// ShellHero change: whether what is dragged over the window can be dropped there.
 thread_local!(static TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 #[implement(IDropTarget)]
@@ -1244,10 +1244,10 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                     paths: ExternalPaths(paths),
                 });
                 self.handle_drag_drop(input);
-                TAKEN.set(true); // SshTabs change
+                TAKEN.set(true); // ShellHero change
             } else {
                 *pdweffect = DROPEFFECT_NONE;
-                TAKEN.set(false); // SshTabs change
+                TAKEN.set(false); // ShellHero change
             }
             self.0
                 .drop_target_helper
@@ -1264,12 +1264,12 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
-        // SshTabs change
+        // ShellHero change
         if !TAKEN.get() {
             unsafe { *pdweffect = DROPEFFECT_NONE };
             return Ok(());
         }
-        // End of SshTabs change.
+        // End of ShellHero change.
         unsafe {
             *pdweffect = DROPEFFECT_COPY;
             self.0

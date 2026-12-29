@@ -28,7 +28,7 @@ use gpui_kit::{
     },
     canvas, div, point, prelude::*, px, uniform_list,
 };
-use sshtabs_core::{
+use shellhero_core::{
     ssh::sftp::{self, Ask, Job, Kind, Listing, Pace, RemotePath, Saved, Source, State, Task as Work, Told},
     store::{FileColumn, FileList, new_id},
 };
@@ -526,7 +526,7 @@ impl FilesView {
         }
         self.tickets += 1;
         let ticket = self.tickets;
-        let folder = self.folder.get_or_insert_with(|| std::env::temp_dir().join(format!("SshTabs-{}", new_id())));
+        let folder = self.folder.get_or_insert_with(|| std::env::temp_dir().join(format!("ShellHero-{}", new_id())));
         // One for each file, because names can be the same.
         let folder = folder.join(ticket.to_string());
         if let Err(e) = std::fs::create_dir_all(&folder) {

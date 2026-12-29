@@ -406,7 +406,9 @@ impl std::fmt::Debug for Store {
     }
 }
 
-const FILE: &str = "SshTabs.json";
+const FILE: &str = "ShellHero.json";
+/// Its name while the program was called SshTabs.
+const FORMER_FILE: &str = "SshTabs.json";
 /// Version 0.1 kept these in `%APPDATA%\SshTabs`.
 const OLD_FILES: [&str; 3] = ["settings.json", "servers.json", "themes.json"];
 
@@ -473,12 +475,17 @@ impl Store {
         Ok(Self::with(dir, data, saved))
     }
 
-    /// Like [`Store::open`], but the first time takes over what an earlier version kept in `old`.
+    /// Like [`Store::open`], but the first time takes over what an earlier version kept in the same
+    /// folder under its former name, or in `old`.
     /// The old files stay as they are.
     pub fn open_or_take_over(dir: &Path, old: &Path) -> Result<Self, StoreError> {
         let store = Self::open(dir)?;
         if store.saved.is_some() {
             return Ok(store);
+        }
+        let (data, former) = load::<DataFile>(&dir.join(FORMER_FILE))?;
+        if former.is_some() {
+            return Ok(Self::with(dir, data, None));
         }
         let settings = load::<Settings>(&old.join(OLD_FILES[0]))?.0;
         let mut data = load::<DataFile>(&old.join(OLD_FILES[1]))?.0;
@@ -664,7 +671,9 @@ impl Store {
         let old = old.into_iter().flat_map(|dir| {
             OLD_FILES[..2].iter().map(|name| dir.join(name)).flat_map(|file| [with_suffix(&file, ".bak"), file])
         });
+        let former = self.dir.join(FORMER_FILE);
         let mut files = vec![with_suffix(&self.dir.join(FILE), ".damaged")];
+        files.extend([".damaged", ".bak", ""].map(|suffix| with_suffix(&former, suffix)));
         files.extend(old);
         files.retain(|file| file.exists());
         files
@@ -1133,7 +1142,7 @@ mod tests {
         let mut s = Store::open(dir.path()).unwrap();
         s.servers.push(sample());
         s.save().unwrap();
-        let text = fs::read_to_string(dir.path().join("SshTabs.json")).unwrap();
+        let text = fs::read_to_string(dir.path().join("ShellHero.json")).unwrap();
         assert!(!text.contains("correct") && !text.contains(&BASE64_STANDARD.encode("correct horse é")));
         let debug = format!("{s:?}");
         assert!(debug.contains("***") && !debug.contains("correct"));
@@ -1153,7 +1162,7 @@ mod tests {
     #[test]
     fn damaged_file_is_left_alone_and_backup_restores() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("SshTabs.json");
+        let file = dir.path().join("ShellHero.json");
         let mut s = Store::open(dir.path()).unwrap();
         s.servers.push(sample());
         s.save().unwrap();
@@ -1164,18 +1173,18 @@ mod tests {
             let Err(StoreError::Damaged { file: f, backup: Some(b), .. }) = Store::open(dir.path()) else {
                 panic!("expected a damaged file with a backup");
             };
-            assert_eq!((f, b), (file.clone(), dir.path().join("SshTabs.json.bak")));
+            assert_eq!((f, b), (file.clone(), dir.path().join("ShellHero.json.bak")));
             assert_eq!(fs::read_to_string(&file).unwrap(), broken);
         }
         Store::restore_backup(&file).unwrap();
         assert_eq!(Store::open(dir.path()).unwrap().servers.len(), 1);
-        assert!(dir.path().join("SshTabs.json.damaged").exists());
+        assert!(dir.path().join("ShellHero.json.damaged").exists());
     }
 
     #[test]
     fn unknown_fields_survive() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("SshTabs.json");
+        let file = dir.path().join("ShellHero.json");
         fs::write(&file, r#"{"later": 1, "servers": [{"id": "a", "name": "x", "future": [2]}]}"#).unwrap();
         let mut s = Store::open(dir.path()).unwrap();
         s.servers[0].name = "y".into();
@@ -1214,6 +1223,38 @@ mod tests {
         let after: Vec<_> = NAMES.map(|f| fs::read(old.join(f)).unwrap()).into();
         assert_eq!(before, after);
         assert_eq!(fs::read_dir(&new).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn data_from_before_the_new_name_is_taken_over_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (none, former) = (dir.path().join("none"), dir.path().join("SshTabs.json"));
+        let open = || Store::open_or_take_over(dir.path(), &none);
+        let mut s = Store::open(dir.path()).unwrap();
+        s.servers.push(sample());
+        s.save().unwrap();
+        fs::rename(dir.path().join("ShellHero.json"), &former).unwrap();
+        let before = fs::read(&former).unwrap();
+
+        let mut s = open().unwrap();
+        assert_eq!(*s.servers[0].password.as_ref().unwrap().reveal().unwrap(), "correct horse é");
+        s.save().unwrap();
+        assert!(dir.path().join("ShellHero.json").exists());
+        s.servers.clear();
+        s.save().unwrap();
+        // From now on only the new file counts, and the former one was not touched.
+        assert!(open().unwrap().servers.is_empty());
+        assert_eq!(fs::read(&former).unwrap(), before);
+        assert!(s.older_copies(None).contains(&former));
+    }
+
+    #[test]
+    fn a_damaged_file_with_the_former_name_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let former = dir.path().join("SshTabs.json");
+        fs::write(&former, "{").unwrap();
+        let result = Store::open_or_take_over(dir.path(), dir.path());
+        assert!(matches!(result, Err(StoreError::Damaged { file, .. }) if file == former));
     }
 
     #[test]

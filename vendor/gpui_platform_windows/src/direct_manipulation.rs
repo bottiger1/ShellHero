@@ -101,7 +101,7 @@ impl DirectManipulationHandler {
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
-                // SshTabs change: the first movement is noticed only while frames are drawn.
+                // ShellHero change: the first movement is noticed only while frames are drawn.
                 FRAME_DEMAND.request_for(std::time::Duration::from_secs(2));
             }
         }
@@ -113,13 +113,13 @@ impl DirectManipulationHandler {
         }
     }
 
-    // SshTabs change
+    // ShellHero change
     pub fn is_moving(&self) -> bool {
         unsafe { self.viewport.GetStatus() }.is_ok_and(|status| {
             status == DIRECTMANIPULATION_RUNNING || status == DIRECTMANIPULATION_INERTIA
         })
     }
-    // End of SshTabs change.
+    // End of ShellHero change.
 
     pub fn drain_events(&self) -> Vec<PlatformInput> {
         std::mem::take(&mut *self.pending_events.borrow_mut())

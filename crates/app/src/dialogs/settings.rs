@@ -9,7 +9,7 @@ use gpui_kit::{
     },
     div, point, prelude::*, px,
 };
-use sshtabs_core::{
+use shellhero_core::{
     APP_NAME,
     store::{Drawing, PqMode, Settings, Theme},
     term::{Frame, MAX_HISTORY_BYTES, Term, history_bytes, most_history_lines},

@@ -1,7 +1,7 @@
 //! How a tab's connection is protected.
 
 use gpui_kit::{App, Context, Render, Window, component::WindowExt as _, div, prelude::*};
-use sshtabs_core::ssh::Security;
+use shellhero_core::ssh::Security;
 
 use super::{column, row};
 

@@ -6997,6 +6997,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellhero"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "gpui-kit",
+ "gpui_renderer_d3d11",
+ "log",
+ "portable-pty",
+ "raw-window-handle",
+ "russh",
+ "russh-sftp",
+ "shellhero-core",
+ "tempfile",
+ "tokio",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "zeroize",
+]
+
+[[package]]
+name = "shellhero-core"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "argon2",
+ "base64 0.22.1",
+ "bytes",
+ "hmac",
+ "libghostty-vt",
+ "russh",
+ "russh-sftp",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "windows 0.62.2",
+ "windows-registry 0.6.1",
+ "zeroize",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7286,51 +7331,6 @@ dependencies = [
  "signature",
  "ssh-cipher",
  "ssh-encoding",
- "zeroize",
-]
-
-[[package]]
-name = "sshtabs"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel",
- "gpui-kit",
- "gpui_renderer_d3d11",
- "log",
- "portable-pty",
- "raw-window-handle",
- "russh",
- "russh-sftp",
- "sshtabs-core",
- "tempfile",
- "tokio",
- "windows 0.62.2",
- "windows-core 0.62.2",
- "zeroize",
-]
-
-[[package]]
-name = "sshtabs-core"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "argon2",
- "base64 0.22.1",
- "bytes",
- "hmac",
- "libghostty-vt",
- "russh",
- "russh-sftp",
- "serde",
- "serde_json",
- "sha1",
- "tempfile",
- "thiserror 2.0.24",
- "tokio",
- "windows 0.62.2",
- "windows-registry 0.6.1",
  "zeroize",
 ]
 

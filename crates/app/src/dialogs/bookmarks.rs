@@ -10,7 +10,7 @@ use gpui_kit::{
     },
     div, prelude::*, px, relative,
 };
-use sshtabs_core::{
+use shellhero_core::{
     ssh::sftp::{self, RemotePath},
     store::Store,
 };
@@ -254,13 +254,13 @@ impl Render for Bookmarks {
 
 #[cfg(test)]
 mod tests {
-    use sshtabs_core::store::Server;
+    use shellhero_core::store::Server;
 
     use super::*;
 
     #[test]
     fn a_server_and_all_servers_have_their_own() {
-        let folder = std::env::temp_dir().join(format!("sshtabs-bookmarks-{}", sshtabs_core::store::new_id()));
+        let folder = std::env::temp_dir().join(format!("shellhero-bookmarks-{}", shellhero_core::store::new_id()));
         let mut store = Store::open(&folder).unwrap();
         store.servers = vec![Server { id: "a".into(), ..Default::default() }, Server { id: "b".into(), ..Default::default() }];
         add(list(&mut store, Some("a")).unwrap(), "/srv".into());

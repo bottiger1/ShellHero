@@ -3,7 +3,7 @@
 //!
 //!   cargo run --release --example demo_server -- <empty folder>
 //!
-//! It fills the folder with saved servers that point to it. Copy SshTabs.exe there and start it
+//! It fills the folder with saved servers that point to it. Copy ShellHero.exe there and start it
 //! with APPDATA and USERPROFILE set to that folder, so that it cannot read real settings or
 //! known_hosts.
 
@@ -15,7 +15,7 @@ use russh::{
     keys::{Algorithm, PrivateKey, key::safe_rng},
     server::{self, Auth, ChannelOpenHandle, Msg, Session},
 };
-use sshtabs_core::store::{PqMode, Secret, Server, Store, Theme, Tunnel, built_in, new_id};
+use shellhero_core::store::{PqMode, Secret, Server, Store, Theme, Tunnel, built_in, new_id};
 use tokio::net::{TcpListener, TcpStream};
 
 #[path = "../../core/src/ssh/file_server.rs"]

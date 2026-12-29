@@ -12,7 +12,7 @@ use gpui_kit::{
     },
     div, prelude::*,
 };
-use sshtabs_core::{
+use shellhero_core::{
     APP_NAME,
     import::{self, ImportPlan},
     ssh::known_hosts::ssh_dir,

@@ -6,7 +6,7 @@ use gpui_kit::{
     App, SharedString, Window,
     component::{Theme as Look, ThemeConfig, ThemeMode},
 };
-use sshtabs_core::{store::Theme, term::Rgb};
+use shellhero_core::{store::Theme, term::Rgb};
 
 use crate::{platform, shared::Shared};
 
@@ -134,7 +134,7 @@ pub fn follow(window: &mut Window, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use sshtabs_core::store::built_in;
+    use shellhero_core::store::built_in;
 
     use super::*;
 

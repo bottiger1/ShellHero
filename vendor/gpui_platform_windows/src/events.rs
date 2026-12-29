@@ -87,14 +87,14 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        // SshTabs change: a change asked for while the window was hidden may still be waiting.
+        // ShellHero change: a change asked for while the window was hidden may still be waiting.
         if matches!(
             msg,
             WM_ACTIVATE | WM_SIZE | WM_SHOWWINDOW | WM_DPICHANGED | WM_DISPLAYCHANGE | WM_GPUI_PRESENTABILITY_CHANGED
         ) {
             FRAME_DEMAND.request();
         }
-        // End of SshTabs change.
+        // End of ShellHero change.
         let handled = match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
@@ -1385,7 +1385,7 @@ impl WindowsWindowInner {
             if force_render {
                 self.state.force_render_pending.set(true);
             }
-            FRAME_DEMAND.request(); // SshTabs change
+            FRAME_DEMAND.request(); // ShellHero change
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
             // loop until the in-progress draw unwinds. The vsync thread
@@ -1400,11 +1400,11 @@ impl WindowsWindowInner {
         self.state.direct_manipulation.update();
 
         let events = self.state.direct_manipulation.drain_events();
-        // SshTabs change: a touchpad gesture and its inertia are only read here.
+        // ShellHero change: a touchpad gesture and its inertia are only read here.
         if !events.is_empty() || self.state.direct_manipulation.is_moving() {
             FRAME_DEMAND.request();
         }
-        // End of SshTabs change.
+        // End of ShellHero change.
         if !events.is_empty() {
             if let Some(mut func) = self.state.callbacks.input.take() {
                 for event in events {

@@ -23,7 +23,7 @@ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
 const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
 const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
 
-// SshTabs change, 2026-12-25: the vsync thread sleeps while no window wants a frame.
+// ShellHero change, 2026-12-25: the vsync thread sleeps while no window wants a frame.
 // Before, it made every window handle a paint message at each refresh, all the time.
 
 /// How long frames keep coming after the last request, so steady drawing never stops and starts.
@@ -66,7 +66,7 @@ impl FrameDemand {
         });
     }
 }
-// End of SshTabs change.
+// End of ShellHero change.
 
 pub(crate) struct VSyncProvider {
     interval: Duration,
@@ -133,7 +133,7 @@ fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Duration {
 mod tests {
     use super::*;
 
-    // SshTabs change
+    // ShellHero change
     #[test]
     fn frame_demand_sleeps_until_asked() {
         static DEMAND: FrameDemand = FrameDemand::new();
@@ -155,7 +155,7 @@ mod tests {
         assert!(woken >= Duration::from_millis(30) && woken < Duration::from_millis(200), "{woken:?}");
         waker.join().unwrap();
     }
-    // End of SshTabs change.
+    // End of ShellHero change.
 
     #[test]
     fn successful_compositor_wait_reports_native_callback() {

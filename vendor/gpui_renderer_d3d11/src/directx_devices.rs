@@ -102,14 +102,14 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
     unsafe { Ok(CreateDXGIFactory2(factory_flag)?) }
 }
 
-// SshTabs change, 2026-12-25: lets the app ask for Windows' software renderer (WARP).
+// ShellHero change, 2026-12-25: lets the app ask for Windows' software renderer (WARP).
 static FORCE_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Draw with the CPU from now on. Call before opening the first window.
 pub fn force_software_rendering() {
     FORCE_SOFTWARE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
-// End of SshTabs change.
+// End of ShellHero change.
 
 #[inline]
 fn get_adapter(
@@ -122,7 +122,7 @@ fn get_adapter(
     D3D_FEATURE_LEVEL,
 )> {
     for adapter_index in 0.. {
-        // SshTabs change: use WARP when asked, or when no graphics card is suitable.
+        // ShellHero change: use WARP when asked, or when no graphics card is suitable.
         let software = FORCE_SOFTWARE.load(std::sync::atomic::Ordering::Relaxed);
         let hardware = if software {
             None
@@ -134,7 +134,7 @@ fn get_adapter(
             Some(adapter) => adapter.cast()?,
             None => unsafe { dxgi_factory.EnumWarpAdapter()? },
         };
-        // End of SshTabs change.
+        // End of ShellHero change.
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             let gpu_name = String::from_utf16_lossy(&desc.Description)
                 .trim_matches(char::from(0))
@@ -155,7 +155,7 @@ fn get_adapter(
         {
             return Ok((adapter, device, context.unwrap(), feature_level));
         }
-        // SshTabs change: WARP was the last resort.
+        // ShellHero change: WARP was the last resort.
         if last {
             anyhow::bail!("no usable Direct3D 11 device, including the software renderer");
         }

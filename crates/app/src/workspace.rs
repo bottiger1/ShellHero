@@ -4,7 +4,7 @@ use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
 
 use gpui_kit::{
     AnyWindowHandle, App, Bounds, Context, DisplayId, Entity, EntityId, FocusHandle, Focusable, Global, Hsla,
-    KeyDownEvent, MouseButton, Pixels, Point, Render, SharedString, Size, Subscription, Task, WeakEntity, Window,
+    KeyDownEvent, MouseButton, Pixels, Point, Render, ScrollHandle, SharedString, Size, Subscription, Task, WeakEntity, Window,
     WindowBounds, WindowOptions, actions,
     assets::IconName as Lucide,
     component::{
@@ -18,7 +18,7 @@ use gpui_kit::{
     },
     WindowControlArea, deferred, div, point, prelude::*, px, relative, size,
 };
-use sshtabs_core::{APP_NAME, store::{SavedTab, Server, TabKind, clean_folder, new_id}};
+use shellhero_core::{APP_NAME, store::{SavedTab, Server, TabKind, clean_folder, new_id}};
 
 use crate::{
     dialogs::{self, line, master::Unlock}, host_keys::HostKeys, icons::{Art, ArtButton as _}, key_list::{self, KeyList}, look, overview, platform,
@@ -28,7 +28,7 @@ use crate::{
 };
 
 actions!(
-    sshtabs,
+    shellhero,
     [CloseTab, NextTab, PreviousTab, Bigger, Smaller, NormalSize]
 );
 
@@ -76,6 +76,12 @@ pub struct Workspace {
     active: usize,
     /// Only counts while something is dragged.
     dragging: Option<Dragging>,
+    /// A tab of another window that is over this one. Only counts while something is dragged.
+    incoming: Option<Incoming>,
+    /// Where the tabs are.
+    strip: ScrollHandle,
+    /// Where `strip` has the preview of the incoming tab, if it has one.
+    preview_at: Cell<Option<usize>>,
     /// This window was made for a tab, so it closes with its last one.
     for_tab: bool,
     show_tunnels: bool,
@@ -101,6 +107,21 @@ struct Dragging {
     to: usize,
     /// Away from the tabs, so it goes to a window of its own.
     out: bool,
+    /// Where in the tab the mouse took it.
+    grip: Point<Pixels>,
+}
+
+/// A tab of another window that would come to this one when dropped now.
+#[derive(Clone, PartialEq)]
+struct Incoming {
+    title: SharedString,
+    sign: Sign,
+    /// The corner of what is drawn under the mouse.
+    corner: Point<Pixels>,
+    /// Where it would go among the tabs.
+    to: usize,
+    /// There is such a tab already, which is shown instead.
+    known: bool,
 }
 
 /// How far below or above the tabs still counts as being on them.
@@ -257,7 +278,7 @@ pub fn label(s: &Server) -> String {
     if s.name.is_empty() { s.host.clone() } else { s.name.clone() }
 }
 
-fn save(cx: &mut App, f: impl FnOnce(&mut sshtabs_core::store::Store)) {
+fn save(cx: &mut App, f: impl FnOnce(&mut shellhero_core::store::Store)) {
     if let Err(e) = Shared::change(cx, f) {
         crate::alert(&e, cx);
     }
@@ -398,6 +419,9 @@ impl Workspace {
             tabs: vec![OpenTab::new(Page::Servers)],
             active: 0,
             dragging: None,
+            incoming: None,
+            strip: ScrollHandle::new(),
+            preview_at: Cell::new(None),
             for_tab: false,
             show_tunnels: false,
             search,
@@ -708,17 +732,73 @@ impl Workspace {
 
     /// Leaves the dragged tab where it is shown, or moves it to the window under the mouse.
     fn drop_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Dragging { from, to, out }) = self.dragging.take() else { return };
+        let Some(Dragging { from, to, out, .. }) = self.dragging.take() else { return };
         if from.max(to) >= self.tabs.len() {
-            return;
+            return Self::end_preview(cx);
         }
         if out {
             let at = window.bounds().origin + window.mouse_position();
-            return self.move_out(from, Some(at), window, cx);
+            self.move_out(from, Some(at), window, cx);
+            // After the move, which goes to where the preview is.
+            return Self::end_preview(cx);
         }
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
         self.select(to, window, cx);
+    }
+
+    /// Shows the dragged tab in the window under the mouse, if it would go there.
+    fn preview_out(&self, window: &Window, cx: &mut Context<Self>) {
+        let Some(d) = self.dragging.filter(|d| d.out && d.from < self.tabs.len()) else { return Self::end_preview(cx) };
+        let page = self.tabs[d.from].page.clone();
+        let (title, sign) = self.face(&page, cx);
+        let at = window.bounds().origin + window.mouse_position();
+        let (this, here) = (cx.entity_id(), window.window_handle());
+        // This window is in use until then, and may be the one under the mouse.
+        cx.defer(move |cx| {
+            let target = window_at(at, this, here, cx).map(|(_, target)| target);
+            for (handle, other) in others(this, cx) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let mouse = (target.as_ref() == Some(&other)).then(|| at - window.bounds().origin);
+                    other.update(cx, |other, cx| {
+                        let incoming = mouse.map(|mouse| {
+                            let known = other.tabs.iter().position(|t| t.page.same_kind(&page));
+                            let to = known.unwrap_or_else(|| other.place_at(mouse));
+                            Incoming { title: title.clone(), sign, corner: mouse - d.grip, to, known: known.is_some() }
+                        });
+                        other.set_incoming(incoming, cx);
+                    });
+                });
+            }
+        });
+    }
+
+    fn end_preview(cx: &mut Context<Self>) {
+        let this = cx.entity_id();
+        cx.defer(move |cx| {
+            for (_, other) in others(this, cx) {
+                other.update(cx, |other, cx| other.set_incoming(None, cx));
+            }
+        });
+    }
+
+    fn set_incoming(&mut self, incoming: Option<Incoming>, cx: &mut Context<Self>) {
+        if self.incoming != incoming {
+            self.incoming = incoming;
+            cx.notify();
+        }
+    }
+
+    /// Where a tab goes that is dropped at this place in the window: at the end, unless it is on the tabs.
+    fn place_at(&self, mouse: Point<Pixels>) -> usize {
+        let strip = self.strip.bounds();
+        if mouse.y <= strip.top() - PULL || mouse.y >= strip.bottom() + PULL {
+            return self.tabs.len();
+        }
+        let preview = self.preview_at.get();
+        let shown = self.tabs.len() + usize::from(preview.is_some());
+        let middles = (0..shown).filter(|i| Some(*i) != preview).filter_map(|i| self.strip.bounds_for_item(i));
+        insert_at(mouse.x - self.strip.offset().x, middles.map(|b| b.center().x))
     }
 
     /// Moves a tab to the program's window at this place on the screen, or to a new one.
@@ -746,7 +826,17 @@ impl Workspace {
                 leave(cx);
                 let _ = handle.update(cx, |_, window, cx| {
                     window.activate_window();
-                    other.update(cx, |other, cx| other.take_in(page, window, cx));
+                    other.update(cx, |other, cx| {
+                        let to = other.incoming.take().map(|i| i.to);
+                        let before = other.tabs.len();
+                        other.take_in(page, window, cx);
+                        // Where the preview was. It was added at the end.
+                        if let Some(to) = to.filter(|to| *to < before && other.tabs.len() > before) {
+                            let tab = other.tabs.remove(before);
+                            other.tabs.insert(to, tab);
+                            other.select(to, window, cx);
+                        }
+                    });
                 });
                 return;
             }
@@ -798,6 +888,26 @@ impl Workspace {
 
     // --- Drawing
 
+    /// The name of a page and what is in front of it.
+    fn face(&self, page: &Page, cx: &App) -> (SharedString, Sign) {
+        let theme = cx.theme();
+        match page {
+            Page::Terminal(view) => {
+                let view = view.read(cx);
+                let color = match &view.status {
+                    Status::Connecting => theme.warning,
+                    Status::Connected { .. } => theme.success,
+                    Status::Closed(_) => theme.muted_foreground,
+                };
+                (view.title(), if view.files.is_some() { Sign::Folder(color) } else { Sign::Dot(color) })
+            }
+            Page::Servers => ("Servers".into(), Sign::Art(Art::Server)),
+            Page::Tunnels => ("Tunnels".into(), Sign::Art(Art::Tunnels)),
+            Page::Keys(_) => ("Keys".into(), Sign::Art(Art::Key)),
+            Page::HostKeys(_) => ("Host keys".into(), Sign::Art(Art::HostKey)),
+        }
+    }
+
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let this = cx.entity();
         let dragging = self.dragging.filter(|d| cx.has_active_drag() && d.from.max(d.to) < self.tabs.len());
@@ -807,29 +917,19 @@ impl Workspace {
             order.remove(from);
             order.insert(to, from);
         }
+        let incoming = self.incoming.as_ref().filter(|i| cx.has_active_drag() && i.to <= self.tabs.len());
+        let preview = incoming.filter(|i| !i.known);
+        self.preview_at.set(preview.map(|i| i.to));
+        let selected = incoming.map(|i| i.to).or_else(|| order.iter().position(|i| *i == self.active));
         let bar = TabBar::new("tabs")
-            .selected_index(order.iter().position(|i| *i == self.active).unwrap_or_default())
+            .track_scroll(&self.strip)
+            .selected_index(selected.unwrap_or_default())
             .max_width(px(220.))
             .menu(true)
             .on_click(cx.listener(|this, i: &usize, window, cx| this.select(*i, window, cx)))
             .context_menu(move |i, menu, _, cx| tab_menu(&this, i, menu, cx));
-        bar.children(order.into_iter().enumerate().map(|(shown_at, i)| {
-            let theme = cx.theme();
-            let (title, sign) = match &self.tabs[i].page {
-                Page::Terminal(view) => {
-                    let view = view.read(cx);
-                    let color = match &view.status {
-                        Status::Connecting => theme.warning,
-                        Status::Connected { .. } => theme.success,
-                        Status::Closed(_) => theme.muted_foreground,
-                    };
-                    (view.title(), if view.files.is_some() { Sign::Folder(color) } else { Sign::Dot(color) })
-                }
-                Page::Servers => ("Servers".into(), Sign::Art(Art::Server)),
-                Page::Tunnels => ("Tunnels".into(), Sign::Art(Art::Tunnels)),
-                Page::Keys(_) => ("Keys".into(), Sign::Art(Art::Key)),
-                Page::HostKeys(_) => ("Host keys".into(), Sign::Art(Art::HostKey)),
-            };
+        let mut tabs: Vec<_> = order.into_iter().enumerate().map(|(shown_at, i)| {
+            let (title, sign) = self.face(&self.tabs[i].page, cx);
             let (this, that, start, over) = (cx.entity(), cx.entity(), cx.entity(), cx.entity());
             let close = (!self.tabs[i].locked).then(|| {
                 Button::new(("close-tab", i)).ghost().xsmall().icon(IconName::Close).tooltip("Close").on_click(
@@ -849,12 +949,12 @@ impl Workspace {
                     that.update(cx, |this, cx| this.close_at(i, window, cx));
                 })
                 .when(!self.tabs[i].locked, |tab| {
-                    tab.on_drag(DraggedTab { title, sign, workspace: cx.weak_entity() }, move |dragged, _, _, cx| {
+                    tab.on_drag(DraggedTab { title, sign, workspace: cx.weak_entity(), home: None }, move |dragged, grip, window, cx| {
                         start.update(cx, |this, cx| {
-                            this.dragging = Some(Dragging { from: i, to: i, out: false });
+                            this.dragging = Some(Dragging { from: i, to: i, out: false, grip });
                             cx.notify();
                         });
-                        let dragged = dragged.clone();
+                        let dragged = DraggedTab { home: Some(window.window_handle()), ..dragged.clone() };
                         cx.new(|_| dragged)
                     })
                 })
@@ -864,14 +964,22 @@ impl Workspace {
                     if shown_at == 0 {
                         let near = at.y > tab.top() - PULL && at.y < tab.bottom() + PULL;
                         let inside = at.x >= px(0.) && at.x < window.viewport_size().width;
-                        over.update(cx, |this, cx| this.drag_tab_out(!(near && inside), cx));
+                        over.update(cx, |this, cx| {
+                            this.drag_tab_out(!(near && inside), cx);
+                            this.preview_out(window, cx);
+                        });
                     }
                     if e.bounds.contains(&e.event.position) {
                         let right_half = e.event.position.x > e.bounds.center().x;
                         over.update(cx, |this, cx| this.drag_tab_over(shown_at, right_half, cx));
                     }
                 })
-        }))
+        }).collect();
+        if let Some(i) = preview {
+            let tab = Tab::new().label(i.title.clone()).prefix(i.sign.draw().ml_2()).suffix(div().mr_1());
+            tabs.insert(i.to, tab.opacity(0.35));
+        }
+        bar.children(tabs)
     }
 
     fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1134,7 +1242,7 @@ impl Workspace {
 }
 
 /// What is in front of a tab's name.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Sign {
     Dot(Hsla),
     /// Its colour tells whether the tab is connected.
@@ -1158,27 +1266,37 @@ struct DraggedTab {
     title: SharedString,
     sign: Sign,
     workspace: WeakEntity<Workspace>,
+    /// The window it comes from.
+    home: Option<AnyWindowHandle>,
+}
+
+/// What a dragged tab looks like under the mouse.
+fn ghost(title: SharedString, sign: Sign, cx: &App) -> gpui_kit::Div {
+    line()
+        .h(px(32.))
+        .max_w(px(320.))
+        .px_3()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().ring)
+        .bg(cx.theme().tab_active)
+        .text_color(cx.theme().tab_active_foreground)
+        .text_sm()
+        .shadow_lg()
+        .child(sign.draw())
+        .child(div().min_w_0().truncate().child(title))
 }
 
 impl Render for DraggedTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI draws it in every window, where the mouse was last seen there. Others have `Incoming`.
+        if self.home != Some(window.window_handle()) {
+            return div();
+        }
         let out = self.workspace.read_with(cx, |w, _| w.tabs.len() > 1 && w.dragging.is_some_and(|d| d.out)).unwrap_or(false);
-        line()
-            .h(px(32.))
-            .max_w(px(320.))
-            .px_3()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().ring)
-            .bg(cx.theme().tab_active)
-            .text_color(cx.theme().tab_active_foreground)
-            .text_sm()
-            .shadow_lg()
-            .child(self.sign.draw())
-            .child(div().min_w_0().truncate().child(self.title.clone()))
-            .when(out, |ghost| {
-                ghost.child(div().flex_none().text_color(cx.theme().muted_foreground).child("New window"))
-            })
+        ghost(self.title.clone(), self.sign, cx).when(out, |ghost| {
+            ghost.child(div().flex_none().text_color(cx.theme().muted_foreground).child("New window"))
+        })
     }
 }
 
@@ -1211,6 +1329,11 @@ fn window_at(
 /// Only past the middle of that tab, or the two would keep swapping.
 fn drag_target(to: usize, over: usize, right_half: bool) -> Option<usize> {
     ((over > to && right_half) || (over < to && !right_half)).then_some(over)
+}
+
+/// Where a tab from another window goes when the mouse is at `x`, given the middles of the tabs.
+fn insert_at(x: Pixels, middles: impl Iterator<Item = Pixels>) -> usize {
+    middles.take_while(|middle| *middle < x).count()
 }
 
 /// Where a dragged folder can go.
@@ -1519,6 +1642,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Smaller, _, cx| this.zoom(-1., cx)))
             .on_action(cx.listener(|this, _: &NormalSize, _, cx| this.zoom(0., cx)))
             .child(main)
+            .children(self.incoming.as_ref().filter(|_| cx.has_active_drag()).map(|i| {
+                let ghost = ghost(i.title.clone(), i.sign, cx).absolute().left(i.corner.x).top(i.corner.y);
+                deferred(ghost).with_priority(2000)
+            }))
             .into_any_element()
     }
 }
@@ -1548,6 +1675,12 @@ mod tests {
         assert_eq!(drag_target(1, 0, true), None);
         assert_eq!(drag_target(1, 0, false), Some(0));
         assert_eq!(drag_target(1, 1, true), None);
+    }
+
+    #[test]
+    fn tabs_from_other_windows_go_between_the_middles() {
+        let at = |x: f32| insert_at(px(x), [px(50.), px(150.)].into_iter());
+        assert_eq!([at(10.), at(60.), at(149.), at(151.), at(900.)], [0, 1, 1, 2, 2]);
     }
 
     #[test]

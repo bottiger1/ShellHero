@@ -102,6 +102,16 @@ mod tests {
     }
 
     #[test]
+    fn counts_again_after_clearing() {
+        let mut t = Term::new(40, 5, 1000).unwrap();
+        t.write(("needle\r\n".repeat(20) + "needle").as_bytes());
+        assert_eq!(t.find("needle").unwrap(), Found { current: 1, total: 21 });
+        t.find_step(true).unwrap();
+        t.clear_buffer().unwrap();
+        assert_eq!(t.find("needle").unwrap(), Found { current: 1, total: 1 });
+    }
+
+    #[test]
     fn highlights_matches_until_closed() {
         let mut t = Term::new(40, 5, 100).unwrap();
         t.write(b"foo bar foo");

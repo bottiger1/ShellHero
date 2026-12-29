@@ -14,8 +14,10 @@ use libghostty_vt::{
     mode::Mode,
     render::{CellIterator, Dirty, RenderState, RowIterator},
     report::SizeReportSize,
+    point::{Coordinate, Point},
+    screen::Screen,
     style::{StyleColor, Underline},
-    terminal::{CursorStyle, ScrollViewport},
+    terminal::{Boundary, CursorStyle, ScrollViewport},
 };
 
 use crate::store::Theme;
@@ -77,6 +79,18 @@ pub struct Position {
     pub total: usize,
 }
 
+impl Position {
+    /// There are lines above the screen.
+    pub fn has_history(&self) -> bool {
+        self.total > self.shown
+    }
+
+    /// Scrolled up, so the newest lines are out of sight.
+    pub fn is_scrolled_up(&self) -> bool {
+        self.top + self.shown < self.total
+    }
+}
+
 /// Everything needed to draw the terminal once. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct Frame {
@@ -89,6 +103,8 @@ pub struct Frame {
     /// The program wants mouse clicks for itself.
     pub mouse_taken: bool,
     pub has_selection: bool,
+    /// A program such as vim shows a page of its own.
+    pub full_screen: bool,
 }
 
 /// Far more than 10,000 ordinary lines need.
@@ -175,6 +191,8 @@ pub struct Term {
     recolor: bool,
     input: input::Input,
     find: Option<find::Find>,
+    /// The buffer is to be cleared once the server has finished the sequence it is sending.
+    clear_pending: bool,
     /// Columns to highlight in each row, as last drawn.
     marks: Vec<Vec<(u16, u16)>>,
 }
@@ -207,6 +225,7 @@ impl Term {
             recolor: false,
             input: input::Input::new()?,
             find: None,
+            clear_pending: false,
             marks: Vec::new(),
         })
     }
@@ -233,8 +252,74 @@ impl Term {
         self.terminal.mode(Mode::SYNC_OUTPUT).unwrap_or(false)
     }
 
-    pub fn write(&mut self, data: &[u8]) {
+    pub fn write(&mut self, mut data: &[u8]) {
+        if self.clear_pending {
+            match self.terminal.vt_write_until(data, Boundary::GROUND) {
+                Ok(Some(stop)) => {
+                    data = &data[stop.consumed..];
+                    self.clear_now();
+                }
+                // Still in the middle, and all of it was taken.
+                Ok(None) => return,
+                Err(_) => self.clear_pending = false,
+            }
+        }
         self.terminal.vt_write(data);
+    }
+
+    /// Forgets the history and the screen, except the line with the cursor, which moves to the top.
+    /// A full-screen program keeps its page, as it would not know that it is gone.
+    pub fn clear_buffer(&mut self) -> Result<()> {
+        // The next search starts at the newest match again.
+        self.find = None;
+        self.terminal.set_selection(None)?;
+        self.scroll_to_bottom()?;
+        // In the middle of a sequence from the server this would break both.
+        if self.terminal.is_vt_ground()? {
+            self.clear_now();
+        } else {
+            self.clear_pending = true;
+        }
+        Ok(())
+    }
+
+    fn clear_now(&mut self) {
+        self.clear_pending = false;
+        if self.is_full_screen() {
+            return;
+        }
+        let (first, last) = self.cursor_line();
+        let height = u32::from(self.height);
+        let (x, y) = (self.terminal.cursor_x().unwrap_or(0), self.terminal.cursor_y().unwrap_or(0));
+        let mut out = String::new();
+        if first > 0 {
+            out += &format!("\x1b[H\x1b[{first}M");
+        }
+        let kept = last - first + 1;
+        if kept < height {
+            out += &format!("\x1b[{}H\x1b[J", kept + 1);
+        }
+        out += &format!("\x1b[{};{}H\x1b[3J", u32::from(y) - first + 1, x + 1);
+        self.terminal.vt_write(out.as_bytes());
+    }
+
+    /// The first and last row of the line the cursor is in. A long one takes several.
+    fn cursor_line(&self) -> (u32, u32) {
+        let row = |y: u32| self.terminal.grid_ref(Point::Active(Coordinate { x: 0, y })).and_then(|r| r.row());
+        let y = u32::from(self.terminal.cursor_y().unwrap_or(0));
+        let (mut first, mut last) = (y, y);
+        while first > 0 && row(first).and_then(|r| r.is_wrap_continuation()).unwrap_or(false) {
+            first -= 1;
+        }
+        while last + 1 < u32::from(self.height) && row(last).and_then(|r| r.is_wrapped()).unwrap_or(false) {
+            last += 1;
+        }
+        (first, last)
+    }
+
+    /// A program such as vim shows a page of its own.
+    fn is_full_screen(&self) -> bool {
+        self.terminal.active_screen().is_ok_and(|s| s == Screen::Alternate)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> Result<()> {
@@ -286,6 +371,7 @@ impl Term {
         let bar = self.terminal.scrollbar()?;
         let mouse_taken = self.terminal.is_mouse_tracking()?;
         let has_selection = self.terminal.selection()?.is_some();
+        let full_screen = self.is_full_screen();
         let snapshot = self.render.update(&self.terminal)?;
         let colors = snapshot.colors()?;
         let (def_fg, def_bg) = (Rgb::from(colors.foreground), Rgb::from(colors.background));
@@ -424,6 +510,7 @@ impl Term {
             },
             mouse_taken,
             has_selection,
+            full_screen,
         })
     }
 }
@@ -554,6 +641,65 @@ mod tests {
         t.frame().unwrap();
         t.scroll(-3).unwrap();
         assert_eq!(t.frame().unwrap().rows[0][0].text, "line13");
+    }
+
+    fn lines(t: &mut Term) -> Vec<String> {
+        t.frame().unwrap().rows.iter().map(|r| r.iter().map(|r| r.text.as_str()).collect()).collect()
+    }
+
+    #[test]
+    fn clearing_keeps_only_the_line_with_the_cursor() {
+        let mut t = Term::new(80, 5, 100).unwrap();
+        for i in 0..20 {
+            t.write(format!("line{i}\r\n").as_bytes());
+        }
+        // The cursor is in the middle of what is typed.
+        t.write(b"$ prompt\x1b[3D");
+        t.scroll(-3).unwrap();
+        let p = t.frame().unwrap().position;
+        assert!(p.has_history() && p.is_scrolled_up());
+        t.clear_buffer().unwrap();
+        assert_eq!(lines(&mut t), ["$ prompt", "", "", "", ""]);
+        let f = t.frame().unwrap();
+        assert!(!f.position.has_history() && !f.position.is_scrolled_up(), "{:?}", f.position);
+        let c = f.cursor.unwrap();
+        assert_eq!((c.col, c.row), (5, 0));
+        // Lines are kept again from here.
+        t.write("\r\nmore".repeat(5).as_bytes());
+        assert!(t.frame().unwrap().position.has_history());
+    }
+
+    #[test]
+    fn clearing_keeps_all_of_a_long_line() {
+        let mut t = Term::new(10, 5, 100).unwrap();
+        t.write(b"one\r\ntwo\r\n0123456789abcdefghijKLM\x1b[1A");
+        t.clear_buffer().unwrap();
+        assert_eq!(lines(&mut t), ["0123456789", "abcdefghij", "KLM", "", ""]);
+        let c = t.frame().unwrap().cursor.unwrap();
+        assert_eq!((c.col, c.row), (3, 1));
+    }
+
+    #[test]
+    fn clearing_leaves_full_screen_programs_alone() {
+        let mut t = Term::new(80, 5, 100).unwrap();
+        t.write(b"\x1b[?1049h\x1b[Hpage\r\nof vim");
+        t.clear_buffer().unwrap();
+        assert!(t.frame().unwrap().full_screen);
+        assert_eq!(lines(&mut t)[..2], ["page", "of vim"]);
+    }
+
+    #[test]
+    fn clearing_waits_for_the_end_of_a_sequence() {
+        let mut t = Term::new(80, 5, 100).unwrap();
+        t.write("line\r\n".repeat(20).as_bytes());
+        t.write(b"\x1b[1;3");
+        t.clear_buffer().unwrap();
+        t.write(b"");
+        assert!(t.frame().unwrap().position.has_history());
+        t.write(b"1mred");
+        let f = t.frame().unwrap();
+        assert!(!f.position.has_history());
+        assert_eq!((f.rows[0][0].text.as_str(), f.rows[0][0].bold), ("red", true));
     }
 
     #[test]

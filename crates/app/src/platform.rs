@@ -3,7 +3,7 @@
 use std::future::Future;
 
 use gpui_kit::{Pixels, Point, Window};
-use sshtabs_core::{APP_NAME, term::Rgb};
+use shellhero_core::{APP_NAME, term::Rgb};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{

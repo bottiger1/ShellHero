@@ -12,7 +12,7 @@ use gpui_kit::{
     },
     div, prelude::*, px,
 };
-use sshtabs_core::{
+use shellhero_core::{
     ssh::{Command, TunnelState, TunnelStatus},
     store::{Tunnel, TunnelKind},
 };

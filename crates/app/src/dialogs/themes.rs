@@ -11,7 +11,7 @@ use gpui_kit::{
     },
     div, prelude::*,
 };
-use sshtabs_core::{store::{Store, Theme, built_in}, term::Rgb};
+use shellhero_core::{store::{Store, Theme, built_in}, term::Rgb};
 
 use super::{dropdown, hint, line, row, text, value};
 use crate::{shared::Shared, terminal_view::hsla};
@@ -231,7 +231,7 @@ mod tests {
     #[test]
     fn saving_keeps_themes_added_meanwhile() {
         let named = |name: &str| Theme { name: name.into(), ..built_in()[0].clone() };
-        let dir = std::env::temp_dir().join("sshtabs-no-such-folder");
+        let dir = std::env::temp_dir().join("shellhero-no-such-folder");
         let mut store = Store::open(&dir).unwrap();
         store.custom_themes = ["Deleted", "Old name", "Imported"].map(named).into();
         let before = vec!["Deleted".into(), "Old name".into()];

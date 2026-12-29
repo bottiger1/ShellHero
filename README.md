@@ -1,4 +1,4 @@
-# SshTabs
+# ShellHero
 
 A simple tabbed SSH client for Windows, made to replace putty-nd. The terminal is Ghostty's.
 
@@ -22,21 +22,24 @@ Needs Rust (the version in `rust-toolchain.toml` is fetched by rustup) and the V
 
     powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-The result is one file, `dist\SshTabs\SshTabs.exe`. It can be copied anywhere you may write.
-Building again replaces only that file, not the saved servers beside it. If SshTabs is running, the old
-program is kept as `SshTabs.old.exe` until the next build.
+The result is one file, `dist\ShellHero\ShellHero.exe`. It can be copied anywhere you may write.
+Building again replaces only that file, not the saved servers beside it. If ShellHero is running, the old
+program is kept as `ShellHero.old.exe` until the next build.
 
 ## Where things are kept
 
 | What | Where |
 |---|---|
-| Servers, settings, themes, accepted server keys | `SshTabs.json` beside the program, with the previous copy in `SshTabs.json.bak` |
-| Errors, if there were any | `SshTabs.log` beside the program |
+| Servers, settings, themes, accepted server keys | `ShellHero.json` beside the program, with the previous copy in `ShellHero.json.bak` |
+| Errors, if there were any | `ShellHero.log` beside the program |
 | New and converted keys | `%USERPROFILE%\.ssh` |
 
 Passwords and private keys are encrypted by Windows for your account, so they cannot be read on another
-PC. Set a master password (Settings > Login) to take them with you: then copying `SshTabs.json` along
+PC. Set a master password (Settings > Login) to take them with you: then copying `ShellHero.json` along
 with the program is enough. A forgotten master password cannot be recovered.
+
+The program was called SshTabs before. A `SshTabs.json` beside it is taken over at the first start and left
+as it is.
 
 The first version kept its files in `%APPDATA%\SshTabs`. They are taken over at the first start and left
 where they are. The same goes for what `%USERPROFILE%\.ssh\known_hosts` says about the saved servers.
@@ -45,4 +48,4 @@ where they are. The same goes for what `%USERPROFILE%\.ssh\known_hosts` says abo
 
     cargo run --release --example demo_server -- C:\some\empty\folder
 
-Then copy `SshTabs.exe` into that folder and start it with `APPDATA` and `USERPROFILE` set to the folder.
+Then copy `ShellHero.exe` into that folder and start it with `APPDATA` and `USERPROFILE` set to the folder.

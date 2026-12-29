@@ -15,7 +15,7 @@ use gpui_kit::{
     },
     div, prelude::*, px, uniform_list,
 };
-use sshtabs_core::{
+use shellhero_core::{
     ssh::known_hosts::{HostKey, host_name, now},
     store::Server,
 };
