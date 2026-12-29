@@ -1,20 +1,68 @@
+<div align="center">
+
 # ShellHero
 
-A simple tabbed SSH client for Windows, made to replace putty-nd. The terminal is Ghostty's.
+**An opinionated, clean, tabbed PuTTY and WinSCP replacement.**
 
-- Saved servers in folders you can drag into any order, with automatic login by password or OpenSSH key
-- Tabs that can be dragged into any order or into their own window, and reopened at the next start
-- Local, remote and SOCKS tunnels, started and stopped per tab, with one page that lists them all
-- Post-quantum encryption when the server has it: prefer, require or off, per server
-- Encryption methods can be rejected by name
-- Defaults for new servers, and quick connect without saving
-- Address, ping and packet loss in the status line
-- Files on the server (SFTP): browse, upload, download, pause, speed limits, drag and drop, bookmarks, and editing in your own editor
-- A list of accepted server keys, with clean-up of unused ones
-- Keeps private keys: makes them, takes over OpenSSH and PuTTY .ppk files, and exports them for OpenSSH
-- An optional master password for saved passwords and keys
-- Imports servers from putty-nd without changing it
-- Colour themes for the whole program, frame rate limits, drawing with the graphics card or the CPU
+Terminal, files and tunnels for your SSH servers, in one small program. Windows only for now.
+
+[Features](#features) · [Build](#build) · [Try it without a server](#try-it-without-a-server)
+
+<img src="docs/images/shell.png" width="900" alt="ShellHero with a shell on a server, and other servers in tabs">
+
+</div>
+
+## Why
+
+- **One program, not two.** The terminal and the files of a server are tabs side by side, with the same saved login.
+- **One file.** No installer and no runtime. Your servers are kept in one file beside it.
+- **A real terminal.** It is built on [Ghostty](https://ghostty.org)'s terminal engine and drawn by the graphics card.
+- **Secure without a manual.** Post-quantum encryption is used whenever the server has it, and saved passwords are always encrypted.
+
+## Features
+
+### Servers and tabs
+
+- Saved servers in folders, with search and login by password or key
+- Tabs you can drag into any order, into their own window and back, without disconnecting
+- Lock a tab, reopen your tabs at the next start, or reconnect by itself when a connection drops
+- Quick connect to an address without saving it
+
+<img src="docs/images/servers.png" width="900" alt="Saved servers in folders">
+
+### Files
+
+- Browse, upload, download, rename, delete and change permissions over SFTP
+- Drag files in from Explorer and out to it
+- Edit a file in your own editor, and it is uploaded each time you save
+- Progress, pause and speed limits for transfers, and bookmarks for folders
+
+<img src="docs/images/files.png" width="900" alt="The files on a server, beside a terminal of the same server">
+
+### Tunnels
+
+- Local, remote and SOCKS tunnels, started with the connection or by hand
+- One page lists them all and says why one failed
+
+<img src="docs/images/tunnels.png" width="900" alt="An active tunnel, and a failed one with the reason">
+
+### Keys and security
+
+- Make keys, add OpenSSH and PuTTY `.ppk` ones, and export them for OpenSSH
+- Prefer, require or turn off post-quantum encryption per server, and reject single methods by name
+- See every server key you accepted, and clean up unused ones
+- An optional master password, so that your servers can move to another PC with you
+
+### Look and feel
+
+- Colour themes for the whole program, which you can edit
+- Hotkeys you can change
+- Address, ping and packet loss always in view
+- Frame rate limits for the background and for battery, and drawing by the CPU if you prefer
+
+### Coming from putty-nd
+
+Your servers, folders, tunnels and keys can be imported. Nothing in PuTTY is changed.
 
 ## Build
 
@@ -49,3 +97,8 @@ where they are. The same goes for what `%USERPROFILE%\.ssh\known_hosts` says abo
     cargo run --release --example demo_server -- C:\some\empty\folder
 
 Then copy `ShellHero.exe` into that folder and start it with `APPDATA` and `USERPROFILE` set to the folder.
+
+## License
+
+[MIT](LICENSE). The two changed GPUI libraries in `vendor` stay under the Apache License 2.0. The licenses of
+all libraries in the program are in its About window.

@@ -1,0 +1,30 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      # The version in rust-toolchain.toml.
+      - name: Install Rust
+        shell: powershell
+        run: rustup toolchain install
+      - name: Build
+        shell: powershell
+        run: .\scripts\build.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ShellHero-windows-x64
+          path: dist/ShellHero/ShellHero.exe
+          if-no-files-found: error
