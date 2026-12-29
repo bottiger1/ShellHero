@@ -79,9 +79,9 @@ program is kept as `ShellHero.old.exe` until the next build.
 
 | What | Where |
 |---|---|
-| Servers, settings, themes, accepted server keys | `ShellHero.json` beside the program, with the previous copy in `ShellHero.json.bak` |
+| Servers, settings, themes, private keys, accepted server keys | `ShellHero.json` beside the program, with the previous copy in `ShellHero.json.bak` |
 | Errors, if there were any | `ShellHero.log` beside the program |
-| New and converted keys | `%USERPROFILE%\.ssh` |
+| Keys converted by the putty-nd import | `%USERPROFILE%\.ssh` |
 
 Passwords and private keys are encrypted by Windows for your account, so they cannot be read on another
 PC. Set a master password (Settings > Login) to take them with you: then copying `ShellHero.json` along
