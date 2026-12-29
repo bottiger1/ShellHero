@@ -15,7 +15,6 @@ use gpui_kit::{
 use shellhero_core::{
     APP_NAME,
     import::{self, ImportPlan},
-    ssh::known_hosts::ssh_dir,
 };
 use zeroize::Zeroizing;
 
@@ -59,7 +58,7 @@ impl ImportForm {
             .filter(|(_, p)| !p.is_empty())
             .collect();
         let mut problems = Vec::new();
-        let saved = Shared::change(cx, |store| problems = import::apply(plan, store, &passphrases, &ssh_dir()));
+        let saved = Shared::change(cx, |store| problems = import::apply(plan, store, &passphrases));
         problems.extend(saved.err());
         let text = if count == 1 { "Imported 1 server.".into() } else { format!("Imported {count} servers.") };
         self.result = Some((text, problems));
@@ -132,12 +131,12 @@ impl Render for ImportForm {
         });
         let form = column()
             .child(hint(
-                "Nothing in putty-nd is changed. Keys are copied to your .ssh folder in OpenSSH's format.",
+                format!("Nothing in putty-nd is changed. Its keys are stored in {APP_NAME}."),
                 cx,
             ))
             .children((!self.passphrases.is_empty()).then(|| {
                 column()
-                    .child(hint("These keys need their passphrase to be converted. Leave it empty to skip the key.", cx))
+                    .child(hint("These keys need their passphrase once. Leave it empty to skip the key.", cx))
                     .children(self.passphrases.iter().map(|(path, input)| {
                         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                         row(name, Input::new(input).small().mask_toggle())

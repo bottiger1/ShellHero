@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     keys::{self, KeyError},
-    store::{DEFAULT_THEME, KeyChoice, Proxy, Secret, Server, Settings, Store, Theme, Tunnel, TunnelKind, built_in},
+    store::{DEFAULT_THEME, KeyChoice, Proxy, Secret, Server, Settings, Store, StoredKey, Theme, Tunnel, TunnelKind, built_in},
     term::Rgb,
 };
 
@@ -499,28 +499,26 @@ fn host_key(name: &str, value: &str) -> Option<(String, u16, PublicKey)> {
     Some((host.trim_matches(['[', ']']).into(), port.parse().ok()?, key))
 }
 
-/// Converts a key once, or finds the copy an earlier import made.
-fn convert(path: &Path, passphrase: Option<&str>, dir: &Path) -> Result<PathBuf, KeyError> {
+/// Stores a PuTTY key, or finds the one an earlier import stored. Other files are used where they are.
+fn take_key(path: &Path, passphrase: Option<&str>, store: &mut Store) -> Result<KeyChoice, String> {
     if !keys::is_ppk(path) {
         // Already in OpenSSH's format, or unreadable, which this reports.
-        return keys::inspect(path, None).map(|_| path.into());
+        return keys::inspect(path, None).map(|_| KeyChoice::Path(path.into())).map_err(|e| e.to_string());
     }
-    let pair = keys::convert_ppk(path, passphrase, passphrase)?;
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let mut n = 1;
-    loop {
-        let to = dir.join(if n == 1 { stem.clone() } else { format!("{stem}-{n}") });
-        match pair.save_new(&to) {
-            Ok(()) => return Ok(to),
-            Err(KeyError::Exists(_)) => {
-                if keys::inspect(&to, None).is_ok_and(|old| old.fingerprint() == pair.fingerprint()) {
-                    return Ok(to);
-                }
-                n += 1;
-            }
-            Err(e) => return Err(e),
-        }
+    let pair = keys::convert_ppk(path, passphrase, None).map_err(|e| e.to_string())?;
+    if let Some(old) = store.keys.iter().find(|k| k.fingerprint() == pair.fingerprint()) {
+        return Ok(KeyChoice::Stored(old.id.clone()));
     }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let stem = if stem.trim().is_empty() { "key" } else { stem.trim() };
+    let name = std::iter::once(stem.to_owned())
+        .chain((2..).map(|n| format!("{stem}-{n}")))
+        .find(|n| !store.key_name_taken(n, ""))
+        .unwrap_or_default();
+    let key = StoredKey::new(&name, &pair)?;
+    let id = key.id.clone();
+    store.keys.push(key);
+    Ok(KeyChoice::Stored(id))
 }
 
 /// Finds a theme with these colours or adds one. Returns its name.
@@ -544,7 +542,6 @@ pub fn apply(
     plan: ImportPlan,
     store: &mut Store,
     passphrases: &HashMap<PathBuf, Zeroizing<String>>,
-    keys_dir: &Path,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let chosen: Vec<Candidate> = plan.servers.into_iter().filter(|c| c.import).collect();
@@ -552,11 +549,11 @@ pub fn apply(
         return problems;
     }
 
-    let mut converted: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
-    let mut key = |path: &Path| {
-        let result = converted.entry(path.into()).or_insert_with(|| {
+    let mut taken: HashMap<PathBuf, Option<KeyChoice>> = HashMap::new();
+    let mut key = |path: &Path, store: &mut Store| {
+        let result = taken.entry(path.into()).or_insert_with(|| {
             let passphrase = passphrases.get(path).map(|p| p.as_str());
-            convert(path, passphrase, keys_dir)
+            take_key(path, passphrase, store)
                 .map_err(|e| problems.push(format!("The key {} was not imported: {e}.", path.display())))
                 .ok()
         });
@@ -565,11 +562,17 @@ pub fn apply(
 
     // Global settings only move over while they are untouched.
     let fresh = Settings::default();
+    let default_key = plan.default_key.as_deref().and_then(|path| key(path, store));
     let settings = &mut store.settings;
-    let default_key = plan.default_key.as_deref().and_then(&mut key);
-    if settings.default_key.is_none() && settings.default_stored_key.is_none() {
-        settings.default_key = default_key.clone();
+    let mine = settings.default_stored_key.clone().map(KeyChoice::Stored).or(settings.default_key.clone().map(KeyChoice::Path));
+    if mine.is_none() {
+        match default_key.clone() {
+            Some(KeyChoice::Stored(id)) => settings.default_stored_key = Some(id),
+            Some(KeyChoice::Path(path)) => settings.default_key = Some(path),
+            _ => {}
+        }
     }
+    let default_is_shared = mine.is_none() || mine == default_key;
     if settings.font == fresh.font && settings.font_size == fresh.font_size {
         settings.font = plan.font.unwrap_or(fresh.font);
         settings.font_size = plan.font_size.unwrap_or(fresh.font_size);
@@ -581,14 +584,11 @@ pub fn apply(
 
     for mut c in chosen {
         c.server.key = match c.server.key {
-            KeyChoice::Default if default_key != store.settings.default_key => {
-                match default_key.clone().or(plan.default_key.clone()) {
-                    Some(path) => KeyChoice::Path(path),
-                    None => KeyChoice::None,
-                }
+            KeyChoice::Default if !default_is_shared => {
+                default_key.clone().or(plan.default_key.clone().map(KeyChoice::Path)).unwrap_or(KeyChoice::None)
             }
             // A key that could not be converted stays visible, so it can be fixed later.
-            KeyChoice::Path(path) => KeyChoice::Path(key(&path).unwrap_or(path)),
+            KeyChoice::Path(path) => key(&path, store).unwrap_or(KeyChoice::Path(path)),
             other => other,
         };
         if c.import_password {

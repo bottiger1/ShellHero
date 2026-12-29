@@ -6,7 +6,7 @@
 
 Terminal, files and tunnels for your SSH servers, in one small program. No install needed. Windows only for now.
 
-[Features](#features) · [Build](#build)
+**[Download for Windows](https://github.com/bottiger1/ShellHero/releases/latest/download/ShellHero.exe)** · [Features](#features) · [Build](#build)
 
 <img src="docs/images/shell.png" width="900" alt="ShellHero with a shell on a server, and other servers in tabs">
 
@@ -81,7 +81,6 @@ program is kept as `ShellHero.old.exe` until the next build.
 |---|---|
 | Servers, settings, themes, private keys, accepted server keys | `ShellHero.json` beside the program, with the previous copy in `ShellHero.json.bak` |
 | Errors, if there were any | `ShellHero.log` beside the program |
-| Keys converted by the putty-nd import | `%USERPROFILE%\.ssh` |
 
 Passwords and private keys are encrypted by Windows for your account, so they cannot be read on another
 PC. Set a master password (Settings > Login) to take them with you: then copying `ShellHero.json` along

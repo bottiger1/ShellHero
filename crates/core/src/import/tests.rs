@@ -35,7 +35,8 @@ fn hide(text: &[u8]) -> String {
 }
 
 struct Setup {
-    dir: tempfile::TempDir,
+    /// Deleted when this goes.
+    _dir: tempfile::TempDir,
     store: Store,
 }
 
@@ -43,17 +44,12 @@ impl Setup {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("store")).unwrap();
-        Self { dir, store }
-    }
-
-    fn keys_dir(&self) -> PathBuf {
-        self.dir.path().join("ssh")
+        Self { _dir: dir, store }
     }
 
     fn import(&mut self, raw: &RawSessions) -> Vec<String> {
         let plan = plan(raw, &self.store);
-        let keys_dir = self.keys_dir();
-        apply(plan, &mut self.store, &HashMap::new(), &keys_dir)
+        apply(plan, &mut self.store, &HashMap::new())
     }
 
     fn server(&self, name: &str) -> &Server {
@@ -170,7 +166,7 @@ fn both_tunnel_formats_are_read() {
 }
 
 #[test]
-fn keys_are_converted_once_and_shared() {
+fn keys_are_stored_once_and_shared() {
     let (shared, locked) = (sample_ppk(false), sample_ppk(true));
     let before = std::fs::read(&shared).unwrap();
     let raw = raw(&[
@@ -183,26 +179,43 @@ fn keys_are_converted_once_and_shared() {
     let mut t = Setup::new();
     let found = plan(&raw, &t.store);
     assert_eq!(found.locked_keys, [PathBuf::from(&locked)]);
-    let keys_dir = t.keys_dir();
     let secrets = HashMap::from([(PathBuf::from(&locked), Zeroizing::new("123".to_owned()))]);
-    let problems = apply(found, &mut t.store, &secrets, &keys_dir);
+    let problems = apply(found, &mut t.store, &secrets);
     assert_eq!(problems.len(), 1, "{problems:?}");
-    let key = t.store.settings.default_key.clone().unwrap();
-    keys::load_private(&key, None).unwrap();
+    let id = t.store.settings.default_stored_key.clone().unwrap();
+    let same = |id: &str, file: &str, passphrase| {
+        let key = t.store.key(id).unwrap();
+        key.open().unwrap().fingerprint() == keys::read_any(Path::new(file), passphrase).unwrap().fingerprint()
+    };
+    assert!(same(&id, &shared, None) && t.store.settings.default_key.is_none());
     assert_eq!(t.server("inherits").key, KeyChoice::Default);
     assert_eq!(t.server("none").key, KeyChoice::None);
     assert_eq!(t.server("missing").key, KeyChoice::Path(r"C:\no\such.ppk".into()));
-    let KeyChoice::Path(path) = &t.server("locked").key else { panic!() };
-    assert!(matches!(keys::load_private(path, None), Err(KeyError::NeedsPassphrase)));
-    keys::load_private(path, Some("123")).unwrap();
+    let KeyChoice::Stored(id) = &t.server("locked").key else { panic!() };
+    assert!(same(id, &locked, Some("123")));
     assert_eq!(std::fs::read(&shared).unwrap(), before, "the original is untouched");
 
-    // A second import finds the same files again.
-    let count = || std::fs::read_dir(&keys_dir).unwrap().count();
-    let files = count();
-    let mut other = Store::open(&t.dir.path().join("other")).unwrap();
-    apply(plan(&raw, &other), &mut other, &secrets, &keys_dir);
-    assert_eq!((other.settings.default_key, count()), (Some(key), files));
+    // A second import finds the same keys again.
+    let (default, count) = (t.store.settings.default_stored_key.clone(), t.store.keys.len());
+    let mut again = plan(&raw, &t.store);
+    again.servers.iter_mut().for_each(|c| c.import = true);
+    apply(again, &mut t.store, &secrets);
+    assert_eq!((t.store.settings.default_stored_key.clone(), t.store.keys.len()), (default, count));
+    assert!(t.store.servers.iter().filter(|s| s.name == "inherits").all(|s| s.key == KeyChoice::Default));
+}
+
+#[test]
+fn an_imported_key_gets_a_free_name() {
+    let shared = sample_ppk(false);
+    let stem = Path::new(&shared).file_stem().unwrap().to_string_lossy().into_owned();
+    let mut t = Setup::new();
+    let mine = StoredKey::new(&stem.to_uppercase(), &keys::generate(keys::KeyKind::Ed25519, "", None).unwrap()).unwrap();
+    t.store.settings.default_stored_key = Some(mine.id.clone());
+    t.store.keys.push(mine.clone());
+    t.import(&raw(&[(DEFAULTS, &[("PublicKeyFile", &shared)]), ("s", &[("HostName", "h")])]));
+    assert_eq!(t.store.keys[1].name, format!("{stem}-2"));
+    assert_eq!(t.store.settings.default_stored_key, Some(mine.id));
+    assert_eq!(t.server("s").key, KeyChoice::Stored(t.store.keys[1].id.clone()));
 }
 
 #[test]
@@ -212,7 +225,7 @@ fn a_default_key_chosen_in_the_app_is_kept() {
     t.store.settings.default_key = Some("C:/mine".into());
     t.import(&raw(&[(DEFAULTS, &[("PublicKeyFile", &shared)]), ("s", &[("HostName", "h")])]));
     assert_eq!(t.store.settings.default_key, Some("C:/mine".into()));
-    assert!(matches!(&t.server("s").key, KeyChoice::Path(p) if p.starts_with(t.dir.path())));
+    assert_eq!(t.server("s").key, KeyChoice::Stored(t.store.keys[0].id.clone()));
 }
 
 #[test]
@@ -244,8 +257,7 @@ fn second_run_leaves_existing_servers_unticked() {
     let mut t = Setup::new();
     let mut first = plan(&raw, &t.store);
     first.servers[1].import = false;
-    let keys_dir = t.keys_dir();
-    apply(first, &mut t.store, &HashMap::new(), &keys_dir);
+    apply(first, &mut t.store, &HashMap::new());
     let second = plan(&raw, &t.store);
     let ticks: Vec<_> = second.servers.iter().map(|c| (c.server.folder.as_str(), c.exists, c.import)).collect();
     assert_eq!(ticks, [("F", true, false), ("", false, true)]);
@@ -340,8 +352,7 @@ fn trusted_keys_move_over_without_replacing_any() {
     known.add("b.example", 2222, &mine);
     let mut found = plan(&raw, &t.store);
     found.servers[2].import = false;
-    let keys_dir = t.keys_dir();
-    assert!(apply(found, &mut t.store, &HashMap::new(), &keys_dir).is_empty());
+    assert!(apply(found, &mut t.store, &HashMap::new()).is_empty());
     assert_eq!(known.all().len(), 3);
     assert_eq!(known.check("a.example", 22, &ed), Verdict::Known);
     use crate::ssh::known_hosts::Verdict;
