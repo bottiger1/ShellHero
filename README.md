@@ -6,7 +6,7 @@
 
 Terminal, files and tunnels for your SSH servers, in one small program. No install needed. Windows only for now.
 
-[Features](#features) · [Build](#build) · [Try it without a server](#try-it-without-a-server)
+[Features](#features) · [Build](#build)
 
 <img src="docs/images/shell.png" width="900" alt="ShellHero with a shell on a server, and other servers in tabs">
 
@@ -87,17 +87,8 @@ Passwords and private keys are encrypted by Windows for your account, so they ca
 PC. Set a master password (Settings > Login) to take them with you: then copying `ShellHero.json` along
 with the program is enough. A forgotten master password cannot be recovered.
 
-The program was called SshTabs before. A `SshTabs.json` beside it is taken over at the first start and left
-as it is.
-
-The first version kept its files in `%APPDATA%\SshTabs`. They are taken over at the first start and left
-where they are. The same goes for what `%USERPROFILE%\.ssh\known_hosts` says about the saved servers.
-
-## Try it without a server
-
-    cargo run --release --example demo_server -- C:\some\empty\folder
-
-Then copy `ShellHero.exe` into that folder and start it with `APPDATA` and `USERPROFILE` set to the folder.
+The first time, what `%USERPROFILE%\.ssh\known_hosts` says about the saved servers is copied. That file is never
+changed.
 
 ## License
 
