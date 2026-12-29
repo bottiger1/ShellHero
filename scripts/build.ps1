@@ -38,7 +38,10 @@ try {
     # Only when it changed, or everything is built again.
     if (-not (Test-Path $file) -or [IO.File]::ReadAllText($file) -cne $new) { [IO.File]::WriteAllText($file, $new) }
 
-    cargo build --release --locked -p shellhero --bin shellhero
+    # Crash messages name source files, so their paths end up in the program. Shorten them, or they
+    # give away the user name of whoever built it. The last match counts.
+    $short = "'''--remap-path-prefix=$env:USERPROFILE=~'''", "'''--remap-path-prefix=$root=shellhero'''"
+    cargo build --release --locked -p shellhero --bin shellhero --config "target.$target.rustflags=[$($short -join ',')]"
     if ($LASTEXITCODE) { throw 'The build failed.' }
 
     # Only the program is replaced. ShellHero.json beside it holds the saved servers.
