@@ -6,10 +6,10 @@ use std::{
 };
 
 use gpui_kit::{App, Bounds};
-use shellhero::{dialogs, errors, hotkeys, platform::{ask, tell}, shared::Shared, workspace};
+use shellhero::{dialogs, errors, hotkeys, platform::{self, ask, tell}, shared::Shared, workspace};
 use shellhero_core::{
     APP_NAME,
-    ssh::known_hosts::OpenSshFile,
+    ssh::{known_hosts::OpenSshFile, sftp},
     store::{Drawing, Store, StoreError},
 };
 
@@ -62,6 +62,7 @@ fn only_copy() -> Option<File> {
 }
 
 fn main() {
+    platform::load_only_from_windows();
     let Some(_lock) = only_copy() else { return };
     errors::start(&Store::default_dir());
     let Some(mut store) = open_store() else { return };
@@ -88,9 +89,13 @@ fn main() {
         gpui_kit::init(cx);
         cx.set_global(Shared { store, runtime: handle, zoom: 0. });
         hotkeys::init(cx);
-        let limit = |cx: &mut App| shellhero_core::ssh::sftp::limit_all(u64::from(Shared::settings(cx).speed_limit) << 10);
-        limit(cx);
-        cx.observe_global::<Shared>(limit).detach();
+        let copying = |cx: &mut App| {
+            let settings = Shared::settings(cx);
+            sftp::limit_all(u64::from(settings.speed_limit) << 10);
+            sftp::copy_at_once(settings.copy_at_once);
+        };
+        copying(cx);
+        cx.observe_global::<Shared>(copying).detach();
         workspace::open_window(Bounds::centered(None, workspace::WINDOW, cx), None, cx, |workspace, window, cx| {
             workspace.update(cx, |workspace, cx| workspace.restore(window, cx));
             if !Shared::settings(cx).import_offered {

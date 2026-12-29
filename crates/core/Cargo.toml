@@ -10,6 +10,8 @@ argon2.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
 hmac.workspace = true
 libghostty-vt.workspace = true
 russh.workspace = true
@@ -19,10 +21,12 @@ serde_json.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-windows-registry.workspace = true
 zeroize.workspace = true
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies]
+windows-registry.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
 workspace = true
 features = [
     "Win32_Foundation",

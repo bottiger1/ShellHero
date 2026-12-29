@@ -268,6 +268,8 @@ pub struct Settings {
     pub editor: Option<PathBuf>,
     /// For everything that is copied together, in KB per second. Zero is no limit.
     pub speed_limit: u32,
+    /// How many files of one folder are copied at the same time.
+    pub copy_at_once: u32,
     /// Folders to come back to on any server.
     pub bookmarks: Vec<String>,
     pub file_list: FileList,
@@ -303,6 +305,7 @@ impl Default for Settings {
             import_offered: false,
             editor: None,
             speed_limit: 0,
+            copy_at_once: 8,
             bookmarks: Vec::new(),
             file_list: FileList::default(),
             collapsed: Vec::new(),

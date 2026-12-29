@@ -6998,7 +6998,7 @@ dependencies = [
 
 [[package]]
 name = "shellhero"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7019,13 +7019,15 @@ dependencies = [
 
 [[package]]
 name = "shellhero-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "argon2",
  "base64 0.22.1",
  "bytes",
+ "futures-util",
+ "getrandom 0.4.4",
  "hmac",
  "libghostty-vt",
  "russh",

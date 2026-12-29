@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 use shellhero_core::{
     APP_NAME,
+    ssh::sftp::MOST_AT_ONCE,
     store::{Drawing, PqMode, Settings, Theme},
     term::{Frame, MAX_HISTORY_BYTES, Term, history_bytes, most_history_lines},
 };
@@ -57,6 +58,7 @@ struct SettingsForm {
     battery: Entity<InputState>,
     editor: Entity<InputState>,
     speed: Entity<InputState>,
+    at_once: Entity<InputState>,
     themes: Entity<ThemeEditor>,
     preview: Option<(Theme, Box<Frame>)>,
     painter: Option<(String, f32, Painter)>,
@@ -82,6 +84,7 @@ pub fn open(window: &mut Window, cx: &mut App) {
         page: LOGIN,
         editor: text(&editor, "Path to a program", window, cx),
         speed: text(&limit((s.speed_limit > 0).then_some(s.speed_limit)), "No limit", window, cx),
+        at_once: text(&s.copy_at_once.to_string(), "8", window, cx),
         key_from: if s.default_stored_key.is_some() { 1 } else if s.default_key.is_some() { 2 } else { 0 },
         key: text(&key, "Path to an OpenSSH private key", window, cx),
         passphrase: SecretField::new(s.default_key_passphrase.clone(), window, cx),
@@ -153,6 +156,7 @@ impl SettingsForm {
         s.frame_limits.background = limit(&self.background, "The background limit")?;
         s.frame_limits.battery = limit(&self.battery, "The battery limit")?;
         s.speed_limit = speed_limit(&value(&self.speed, cx)).map_err(on(FILES))?;
+        s.copy_at_once = number(&value(&self.at_once, cx), "The number of files to copy at once", 1, MOST_AT_ONCE).map_err(on(FILES))?;
         // Copied from Explorer it has quotes.
         let editor = value(&self.editor, cx).trim_matches('"').to_owned();
         if !editor.is_empty() && !std::path::Path::new(&editor).is_file() {
@@ -508,7 +512,11 @@ impl Render for SettingsForm {
                         target.update(cx, |input, cx| input.set_value(SPEEDS[i].1, window, cx));
                     }),
                 )
-            })),
+            }))
+            .child(row(
+                "Copy at once",
+                line().child(short(&self.at_once)).child(div().text_sm().child("files of a folder. More is faster for many small ones")),
+            )),
             HOTKEYS => self.render_hotkeys(cx),
             _ => column()
                 .child(row(

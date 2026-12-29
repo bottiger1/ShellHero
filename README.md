@@ -36,7 +36,7 @@ Terminal, files and tunnels for your SSH servers, in one small program. No insta
 - Browse, upload, download, rename, delete and change permissions over SFTP
 - Drag files in from Explorer and out to it
 - Edit a file in your own editor, and it is uploaded each time you save
-- Progress, pause and speed limits for transfers, and bookmarks for folders
+- Several files copied at once, with progress, pause and speed limits, and bookmarks for folders
 
 <img src="docs/images/files.png" width="900" alt="The files on a server, beside a terminal of the same server">
 

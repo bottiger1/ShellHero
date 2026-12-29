@@ -11,7 +11,10 @@ use windows::{
         Graphics::Dwm::{
             DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
         },
-        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        System::{
+            LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories},
+            Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+        },
         UI::WindowsAndMessaging::{
             IDYES, IsIconic, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
         },
@@ -24,6 +27,13 @@ fn handle(window: &Window) -> Option<HWND> {
         Ok(RawWindowHandle::Win32(h)) => Some(HWND(h.hwnd.get() as *mut _)),
         _ => None,
     }
+}
+
+/// From now on libraries asked for by name only come from the Windows folder, not from beside the
+/// program. "build.rs" does the same for those that load before it starts.
+pub fn load_only_from_windows() {
+    // SAFETY: only changes where later calls look. Windows 10 always has it.
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
 }
 
 pub fn is_minimized(window: &Window) -> bool {

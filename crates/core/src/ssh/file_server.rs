@@ -218,7 +218,10 @@ impl Handler for FileServer {
     }
 
     async fn read(&mut self, id: u32, handle: SftpHandle, offset: u64, len: u32) -> Reply<Data> {
-        tokio::time::sleep(self.setup.slow).await;
+        // Even no time at all would last until the next tick of Windows' clock.
+        if !self.setup.slow.is_zero() {
+            tokio::time::sleep(self.setup.slow).await;
+        }
         let mut data = Vec::new();
         match self.open.get_mut(&number(&handle)) {
             Some(Open::File(file)) => {
@@ -232,7 +235,10 @@ impl Handler for FileServer {
     }
 
     async fn write(&mut self, id: u32, handle: SftpHandle, offset: u64, data: Vec<u8>) -> Reply<Status> {
-        tokio::time::sleep(self.setup.slow).await;
+        // Even no time at all would last until the next tick of Windows' clock.
+        if !self.setup.slow.is_zero() {
+            tokio::time::sleep(self.setup.slow).await;
+        }
         let Some(Open::File(file)) = self.open.get_mut(&number(&handle)) else { return Err(StatusCode::Failure.into()) };
         file.seek(SeekFrom::Start(offset)).map_err(failed)?;
         file.write_all(&data).map_err(failed)?;

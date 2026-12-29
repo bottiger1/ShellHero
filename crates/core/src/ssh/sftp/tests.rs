@@ -22,13 +22,20 @@ fn path(p: &str) -> RemotePath {
 
 impl Window {
     async fn open(setup: impl FnOnce(&mut file_server::Setup)) -> Self {
+        Self::open_at(setup, Duration::ZERO).await
+    }
+
+    async fn open_at(setup: impl FnOnce(&mut file_server::Setup), delay: Duration) -> Self {
         let there = tempfile::tempdir().unwrap();
         let mut files = file_server::Setup { root: there.path().into(), posix_rename: true, ..Default::default() };
         setup(&mut files);
         let server = TestServer::start(Setup { files: Some(files), ..Default::default() }).await;
         let mut options = options(&server);
         options.files = true;
-        options.known_hosts.add("127.0.0.1", server.port, &server.key);
+        if !delay.is_zero() {
+            options.port = far_away(server.port, delay).await;
+        }
+        options.known_hosts.add("127.0.0.1", options.port, &server.key);
         let (commands, mut events) = connect(options, &tokio::runtime::Handle::current());
         while !matches!(events.recv().await.expect("connected"), Event::Connected(_)) {}
         let (files, desk) = super::files();
@@ -134,6 +141,79 @@ fn all(dir: &tempfile::TempDir) -> Vec<String> {
 const DONE: State = State::Done { left_out: 0 };
 
 #[test]
+fn a_name_listed_again_and_again_does_not_take_forever() {
+    let (mut taken, start) = (Names::default(), Instant::now());
+    let last = (0..100_000).map(|_| taken.free("a.txt")).last().unwrap();
+    assert_eq!(last, "a (100000).txt");
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+/// A server that takes this long to reach. Returns the port to connect to.
+async fn far_away(port: u16, delay: Duration) -> u16 {
+    async fn carry(mut from: tokio::net::tcp::OwnedReadHalf, mut to: tokio::net::tcp::OwnedWriteHalf, delay: Duration) {
+        let (send, mut queue) = mpsc::unbounded_channel();
+        let read = async move {
+            let mut data = vec![0; 64 * 1024];
+            while let Ok(n @ 1..) = from.read(&mut data).await {
+                let _ = send.send((Instant::now() + delay, data[..n].to_vec()));
+            }
+        };
+        let write = async move {
+            while let Some((due, data)) = queue.recv().await {
+                tokio::time::sleep_until(due.into()).await;
+                if to.write_all(&data).await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::join!(read, write);
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let near = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let _ = (client.set_nodelay(true), server.set_nodelay(true));
+            let ((from_client, to_client), (from_server, to_server)) = (client.into_split(), server.into_split());
+            tokio::spawn(carry(from_client, to_server, delay));
+            tokio::spawn(carry(from_server, to_client, delay));
+        }
+    });
+    near
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_small_files_do_not_wait_for_each_other() {
+    let mut w = Window::open_at(|_| {}, Duration::from_millis(20)).await;
+    let names: Vec<_> = (0..60).map(|i| format!("many/{i}.txt")).collect();
+    names.iter().for_each(|n| make(&w.here, n, n.as_bytes()));
+    let start = Instant::now();
+    assert_eq!(w.upload(&["many"], "/").await[0].state, DONE);
+    let up = start.elapsed();
+    fs::remove_dir_all(w.here.path().join("many")).unwrap();
+    w.ask(Ask::Clear);
+    let start = Instant::now();
+    assert_eq!(w.download(&["/many"]).await[0].state, DONE);
+    let down = start.elapsed();
+    println!("60 files: up {up:?}, down {down:?}");
+    assert!(names.iter().all(|n| get(&w.here, n) == n.as_bytes() && get(&w.there, n) == n.as_bytes()));
+    assert_eq!((all(&w.here).len(), all(&w.there).len()), (61, 61));
+    // One after the other, the waiting alone takes 7 seconds or more.
+    assert!(up + down < Duration::from_secs(7), "{up:?} {down:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_copied_at_the_same_time_leave_nothing_behind() {
+    let mut w = Window::open(|f| f.slow = Duration::from_millis(20)).await;
+    (0..12).for_each(|i| make(&w.here, &format!("many/{i}"), &vec![1; 2_000_000]));
+    w.ask(Ask::Upload { from: vec![w.here.path().join("many")], to: path("/") });
+    let id = w.until(|jobs| jobs[0].done > 0).await[0].id;
+    w.ask(Ask::Stop(id));
+    assert_eq!(w.settled().await[0].state, State::Stopped);
+    assert!(!all(&w.there).iter().any(|n| n.ends_with(".part")), "{:?}", all(&w.there));
+}
+
+#[test]
 fn names_from_the_server_are_made_safe() {
     let cases = [
         ("a.txt", "a.txt"), ("..", "_"), ("...", "_"), ("a/../b", "a_.._b"), ("C:\\x", "C__x"), ("a:stream", "a_stream"),
@@ -145,8 +225,8 @@ fn names_from_the_server_are_made_safe() {
     }
     assert_eq!(local_name("invoice\u{202e}fdp.exe".as_bytes()), "invoice_fdp.exe");
     assert_eq!(shown("gpj.\u{202e}exe".as_bytes()), "gpj.\u{fffd}exe");
-    let mut taken = HashSet::new();
-    assert_eq!(["A.txt", "a.txt", "a.TXT", ".x", ".X"].map(|n| free_name(n, &mut taken)), ["A.txt", "a (2).txt", "a (3).TXT", ".x", ".X (2)"]);
+    let mut taken = Names::default();
+    assert_eq!(["A.txt", "a.txt", "a.TXT", ".x", ".X"].map(|n| taken.free(n)), ["A.txt", "a (2).txt", "a (3).TXT", ".x", ".X (2)"]);
     assert_eq!([parent(&path("/a/b/")), parent(&path("/a")), parent(&path("/"))], [path("/a"), path("/"), path("/")]);
 }
 

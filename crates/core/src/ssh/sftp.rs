@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use russh::{
     Channel,
     ChannelMsg, ChannelStream,
@@ -642,7 +643,7 @@ impl Server {
         let (mut folders, mut room) = (vec![(from, to)], Room::new());
         while let Some((from, to)) = folders.pop() {
             // Names that only differ in case are the same here.
-            let mut taken = HashSet::new();
+            let mut taken = Names::default();
             for (path, m) in read(self, &from, &mut room).await? {
                 let mut target = m.clone();
                 if m.is_symlink() {
@@ -661,7 +662,7 @@ impl Server {
                     left_out += 1;
                     continue;
                 }
-                let to = to.join(free_name(&local_name_of(&path), &mut taken));
+                let to = to.join(taken.free(&local_name_of(&path)));
                 if what == Kind::Folder {
                     steps.push(Step::Folder(to.clone()));
                     folders.push((path, to));
@@ -730,9 +731,9 @@ impl Source {
     /// links and devices are left out.
     pub fn everything(&self, from: &[RemotePath]) -> Result<(Vec<Item>, usize), String> {
         let work = async {
-            let (mut items, mut left_out, mut taken) = (Vec::new(), 0, HashSet::new());
+            let (mut items, mut left_out, mut taken) = (Vec::new(), 0, Names::default());
             for path in from {
-                let to = free_name(&local_name_of(path), &mut taken);
+                let to = taken.free(&local_name_of(path));
                 let (steps, left) = about(name_of(path), self.sftp.steps(path.clone(), to.into()).await)?;
                 left_out += left;
                 items.extend(steps.into_iter().map(|step| match step {
@@ -1481,6 +1482,18 @@ impl Drop for Part {
     }
 }
 
+/// How many files of one job are copied at the same time.
+static AT_ONCE: AtomicUsize = AtomicUsize::new(8);
+/// More would mostly take memory.
+pub const MOST_AT_ONCE: u32 = 32;
+
+/// Sets how many files of one job are copied at the same time. Jobs that are under way follow.
+pub fn copy_at_once(files: u32) {
+    AT_ONCE.store(files.clamp(1, MOST_AT_ONCE) as usize, Ordering::Relaxed);
+}
+
+const INCOMPLETE: &str = "The file on the server is incomplete.";
+
 /// One job at work.
 struct Copy {
     sftp: Arc<Server>,
@@ -1514,6 +1527,53 @@ impl Copy {
             What::Delete(paths) => self.delete(paths).await.map(|()| 0),
             What::Permissions(paths, change) => self.permissions(paths, change).await.map(|()| 0),
         }
+    }
+
+    /// Copies several files at once. For small ones most of the time goes into waiting for the
+    /// server. When one fails or the user stops the job, the others tidy up before this returns.
+    async fn each<'a, T, W>(&self, files: impl IntoIterator<Item = T>, work: impl Fn(&'a Copy, T) -> W, with: (&'a Copy, watch::Sender<bool>)) -> Result<(), Halt>
+    where
+        W: Future<Output = Result<(), Halt>>,
+    {
+        let (copy, halt) = with;
+        let (mut files, mut busy) = (files.into_iter(), FuturesUnordered::new());
+        let mut stop = self.progress.stop.clone();
+        let mut result = Ok(());
+        loop {
+            while result.is_ok()
+                && busy.len() < AT_ONCE.load(Ordering::Relaxed)
+                && let Some(file) = files.next()
+            {
+                busy.push(work(copy, file));
+            }
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stop| *stop), if result.is_ok() => {
+                    result = Err(Halt::Stopped);
+                    halt.send_replace(true);
+                }
+                done = busy.next() => match done {
+                    None => return result,
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        halt.send_replace(true);
+                        result = Err(match (result, e) {
+                            (Ok(()) | Err(Halt::Stopped), e) => e,
+                            // Worth knowing for every file.
+                            (Err(Halt::Failed(first)), Halt::Failed(why)) if why.contains(INCOMPLETE) => Halt::Failed(format!("{first} {why}")),
+                            (Err(first), _) => first,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same job, with a stop of its own for [`Copy::each`].
+    fn part(&self) -> (Copy, watch::Sender<bool>) {
+        let (halt, stop) = watch::channel(false);
+        let progress = Progress { stop, ..self.progress.clone() };
+        (Copy { sftp: self.sftp.clone(), id: self.id, replace: self.replace, asked: self.asked.clone(), progress }, halt)
     }
 
     // --- Deleting
@@ -1749,6 +1809,7 @@ impl Copy {
             Step::Folder(_) => None,
         };
         self.check(steps.iter().filter_map(clash).collect())?;
+        let mut files = Vec::new();
         for step in &steps {
             match step {
                 Step::Folder(path) if there.contains_key(path) => {}
@@ -1757,9 +1818,12 @@ impl Copy {
                     about(name_of(path), made)?;
                 }
                 Step::File { to, size, .. } if self.replace == Some(false) && there.contains_key(to) => self.progress.skip(*size),
-                Step::File { from, to, .. } => about(name_of(to), self.upload_file(from, to, there.get(to)).await)?,
+                Step::File { from, to, .. } => files.push((from, to)),
             }
         }
+        let (copy, halt) = self.part();
+        let there = &there;
+        self.each(files, |copy, (from, to)| async move { about(name_of(to), copy.upload_file(from, to, there.get(to)).await) }, (&copy, halt)).await?;
         Ok(left_out)
     }
 
@@ -1841,8 +1905,8 @@ impl Copy {
         };
         match result {
             Err(e) if written == to && old.is_some() => Err(match e {
-                Halt::Failed(why) => Halt::Failed(format!("{why} The file on the server is incomplete.")),
-                _ => Halt::Failed("Stopped. The file on the server is incomplete.".into()),
+                Halt::Failed(why) => Halt::Failed(format!("{why} {INCOMPLETE}")),
+                _ => Halt::Failed(format!("Stopped. {INCOMPLETE}")),
             }),
             Err(e) => {
                 let _ = tokio::time::timeout(Duration::from_secs(10), self.sftp.remove_file(written.clone())).await;
@@ -1894,13 +1958,16 @@ impl Copy {
             }
         }
         self.check(clashes)?;
+        let mut files = Vec::new();
         for step in &steps {
             match step {
                 Step::Folder(path) => about(file_name(path), tokio::fs::create_dir_all(path).await.map_err(Halt::from))?,
                 Step::File { to, size, .. } if self.replace == Some(false) && to.exists() => self.progress.skip(*size),
-                Step::File { from, to, .. } => about(name_of(from), self.progress.or_stop(self.download_file(from, to)).await)?,
+                Step::File { from, to, .. } => files.push((from, to)),
             }
         }
+        let (copy, halt) = self.part();
+        self.each(files, |copy, (from, to)| async move { about(name_of(from), copy.progress.or_stop(copy.download_file(from, to)).await) }, (&copy, halt)).await?;
         Ok(left_out)
     }
 
@@ -1954,14 +2021,35 @@ fn seconds(time: std::time::SystemTime) -> Option<u32> {
     time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs().try_into().ok()
 }
 
-/// The name, or one with a number if it is taken.
-fn free_name(name: &str, taken: &mut HashSet<String>) -> String {
-    let (stem, dot, end) = match name.rsplit_once('.') {
-        Some((stem, end)) if !stem.is_empty() => (stem, ".", end),
-        _ => (name, "", ""),
-    };
-    let names = std::iter::once(name.to_owned()).chain((2..).map(|n| format!("{stem} ({n}){dot}{end}")));
-    names.into_iter().find(|name| taken.insert(name.to_lowercase())).unwrap_or_default()
+/// The names used in one folder of this PC.
+#[derive(Default)]
+struct Names {
+    taken: HashSet<String>,
+    /// The next number to try for a name. Starting over each time would take forever when a server
+    /// lists the same name again and again.
+    next: HashMap<String, u32>,
+}
+
+impl Names {
+    /// The name, or one with a number if it is taken.
+    fn free(&mut self, name: &str) -> String {
+        let lower = name.to_lowercase();
+        if self.taken.insert(lower.clone()) {
+            return name.to_owned();
+        }
+        let (stem, dot, end) = match name.rsplit_once('.') {
+            Some((stem, end)) if !stem.is_empty() => (stem, ".", end),
+            _ => (name, "", ""),
+        };
+        let next = self.next.entry(lower).or_insert(2);
+        loop {
+            let name = format!("{stem} ({next}){dot}{end}");
+            *next += 1;
+            if self.taken.insert(name.to_lowercase()) {
+                return name;
+            }
+        }
+    }
 }
 
 /// Everything in a file or folder of this PC, each folder before what is in it.

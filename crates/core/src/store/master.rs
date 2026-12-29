@@ -9,7 +9,6 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
-use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use zeroize::Zeroizing;
 
 use super::{Secret, SecretError};
@@ -38,9 +37,7 @@ fn vault_mut() -> RwLockWriteGuard<'static, Vault> {
 
 fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, MasterError> {
     let mut bytes = Zeroizing::new([0; N]);
-    unsafe { BCryptGenRandom(None, &mut *bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
-        .ok()
-        .map_err(|_| MasterError::Failed)?;
+    getrandom::fill(&mut *bytes).map_err(|_| MasterError::Failed)?;
     Ok(bytes)
 }
 
