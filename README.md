@@ -4,7 +4,7 @@
 
 **An opinionated, clean, tabbed PuTTY and WinSCP replacement.**
 
-Terminal, files and tunnels for your SSH servers, in one small program. Windows only for now.
+Terminal, files and tunnels for your SSH servers, in one small program. No install needed. Windows only for now.
 
 [Features](#features) · [Build](#build) · [Try it without a server](#try-it-without-a-server)
 
@@ -15,7 +15,8 @@ Terminal, files and tunnels for your SSH servers, in one small program. Windows 
 ## Why
 
 - **One program, not two.** The terminal and the files of a server are tabs side by side, with the same saved login.
-- **One file.** No installer and no runtime. Your servers are kept in one file beside it.
+- **No install needed.** Download one `.exe` and run it. Your servers and settings are saved in one file next to it,
+  `ShellHero.json`.
 - **A real terminal.** It is built on [Ghostty](https://ghostty.org)'s terminal engine and drawn by the graphics card.
 - **Secure without a manual.** Post-quantum encryption is used whenever the server has it, and saved passwords are always encrypted.
 
